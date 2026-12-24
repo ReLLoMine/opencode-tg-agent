@@ -578,6 +578,58 @@ test("prompt shows which message the user is replying to", async () => {
   }
 });
 
+test("message_reaction updates are archived (who/emoji/removal) and never trigger the agent", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleUpdate({
+      message_reaction: {
+        chat: { id: -100, type: "supergroup", title: "Work" },
+        message_id: 33,
+        user: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+        date: Math.floor(Date.now() / 1000),
+        old_reaction: [],
+        new_reaction: [{ type: "emoji", emoji: "🔥" }],
+      },
+    });
+    assert.equal(h.prompts.length, 0); // reaction is a passive event
+    assert.equal(h.sent.length, 0);
+    await h.agent.handleUpdate({
+      message_reaction: {
+        chat: { id: -100, type: "supergroup", title: "Work" },
+        message_id: 33,
+        user: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+        date: Math.floor(Date.now() / 1000) + 1,
+        old_reaction: [{ type: "emoji", emoji: "🔥" }],
+        new_reaction: [],
+      },
+    });
+    const hist = h.archive.read({ chatId: -100 });
+    assert.equal(hist.length, 2); // both events kept even for the same message
+    assert.equal(hist[0].direction, "reaction");
+    assert.deepEqual(hist[0].reaction, { added: ["🔥"], removed: [] });
+    assert.equal(hist[0].userName, "Vasya (@vasya)");
+    assert.deepEqual(hist[1].reaction, { added: [], removed: ["🔥"] });
+    const text = await h.agent.toolHistory({ chat: "work" });
+    assert.match(text, /#33 Vasya \(@vasya\) reaction: \+🔥/);
+    assert.match(text, /#33 Vasya \(@vasya\) reaction: −🔥/);
+    assert.match(await h.agent.toolSearch({ query: "🔥" }), /#33/);
+    // unapproved chat reactions are ignored
+    await h.agent.handleUpdate({
+      message_reaction: {
+        chat: { id: 999, type: "private" },
+        message_id: 1,
+        user: { id: 8, first_name: "X" },
+        date: Math.floor(Date.now() / 1000),
+        old_reaction: [],
+        new_reaction: [{ type: "emoji", emoji: "👍" }],
+      },
+    });
+    assert.equal(h.archive.read({ chatId: 999 }).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("backlog messages are archived but do not trigger", async () => {
   const h = makeHarness();
   try {

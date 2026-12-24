@@ -15,7 +15,12 @@ export class MessageArchive {
     if (!existsSync(file)) writeFileSync(file, "", "utf8");
   }
 
-  private key(m: Pick<ArchivedMsg, "chatId" | "messageId" | "direction">): string {
+  private key(m: ArchivedMsg): string {
+    if (m.direction === "reaction") {
+      // reactions are repeatable events on the same message: key by actor + time + payload
+      const payload = (m.reaction?.added ?? []).join(",") + "/" + (m.reaction?.removed ?? []).join(",");
+      return `${m.chatId}:${m.messageId}:reaction:${m.userId ?? "?"}:${m.ts}:${payload}`;
+    }
     return `${m.chatId}:${m.messageId}:${m.direction}`;
   }
 
@@ -68,7 +73,8 @@ export class MessageArchive {
     const terms = needle.split(/\s+/);
     const all = this.readAll().filter((m) => input.chatId === undefined || m.chatId === input.chatId);
     const hits = all.filter((m) => {
-      const hay = `${m.text ?? ""} ${m.userName ?? ""}`.toLowerCase();
+      const reaction = m.reaction ? `${m.reaction.added.join(" ")} ${m.reaction.removed.join(" ")}` : "";
+      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
     hits.sort((a, b) => b.ts - a.ts);

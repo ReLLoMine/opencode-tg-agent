@@ -10,6 +10,7 @@ import {
   markdownToHtml,
   parseFormAnswer,
   parseTgMessage,
+  parseTgReaction,
   shortenForCard,
   splitText,
 } from "../src/pure.ts";
@@ -183,6 +184,38 @@ test("describeFormFields skips hidden and external", () => {
   assert.match(s, /Yes=y/);
   assert.ok(!s.includes("secret"));
   assert.ok(!s.includes("oauth"));
+});
+
+test("parseTgReaction normalizes added/removed emoji and custom emoji", () => {
+  const r = parseTgReaction({
+    chat: { id: -100, type: "supergroup", title: "Work" },
+    message_id: 42,
+    user: { id: 7, first_name: "Vasya", username: "vasya" },
+    date: 1700000000,
+    old_reaction: [{ type: "emoji", emoji: "👀" }],
+    new_reaction: [{ type: "emoji", emoji: "👍" }, { type: "custom_emoji", custom_emoji_id: "9" }],
+  })!;
+  assert.equal(r.chatId, -100);
+  assert.equal(r.messageId, 42);
+  assert.equal(r.userName, "Vasya (@vasya)");
+  assert.deepEqual(r.added, ["👍", "custom:9"]);
+  assert.deepEqual(r.removed, ["👀"]);
+  // removing the last reaction
+  const cleared = parseTgReaction({
+    chat: { id: 1, type: "private" },
+    message_id: 5,
+    user: { id: 2 },
+    date: 1,
+    old_reaction: [{ type: "emoji", emoji: "👍" }],
+    new_reaction: [],
+  })!;
+  assert.deepEqual(cleared.added, []);
+  assert.deepEqual(cleared.removed, ["👍"]);
+  // no change -> null
+  assert.equal(
+    parseTgReaction({ chat: { id: 1, type: "private" }, message_id: 5, date: 1, old_reaction: [{ type: "emoji", emoji: "👍" }], new_reaction: [{ type: "emoji", emoji: "👍" }] }),
+    null,
+  );
 });
 
 test("shortenForCard keeps first lines and caps length with ellipsis", () => {

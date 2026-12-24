@@ -232,9 +232,57 @@ export function buildPromptText(origin: Origin, text: string): string {
 export function formatHistoryLine(m: ArchivedMsg): string {
   const d = new Date(m.ts);
   const ts = isNaN(d.getTime()) ? "?" : d.toISOString().replace("T", " ").slice(0, 16) + "Z";
-  const who = m.direction === "in" ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
+  const who = m.direction === "in" ? m.userName ?? `user${m.userId ?? "?"}` : m.direction === "reaction" ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
+  if (m.direction === "reaction") {
+    const added = m.reaction?.added?.length ? `+${m.reaction.added.join(" ")}` : "";
+    const removed = m.reaction?.removed?.length ? `−${m.reaction.removed.join(" ")}` : "";
+    return `${ts} #${m.messageId} ${who} reaction: ${[added, removed].filter(Boolean).join(" ")}`.trim();
+  }
   const body = m.text?.trim() || (m.media ? `[${m.media}]` : "[empty]");
   return `${ts} #${m.messageId} ${who}: ${body}`;
+}
+
+export interface InboundReaction {
+  chatId: number;
+  chatType: string;
+  chatTitle?: string;
+  messageId: number;
+  userId?: number;
+  userName?: string;
+  dateMs: number;
+  added: string[];
+  removed: string[];
+}
+
+function reactionEmojiOf(r: any): string | undefined {
+  if (!r || typeof r !== "object") return undefined;
+  if (r.type === "emoji" && typeof r.emoji === "string") return r.emoji;
+  if (r.type === "custom_emoji" && typeof r.custom_emoji_id === "string") return `custom:${r.custom_emoji_id}`;
+  if (r.type === "paid") return "⭐";
+  return undefined;
+}
+
+/** Normalize a Telegram `message_reaction` update (old/new reaction sets -> added/removed). */
+export function parseTgReaction(raw: any): InboundReaction | null {
+  if (!raw?.chat || typeof raw.chat.id !== "number" || typeof raw.message_id !== "number") return null;
+  const list = (arr: any): string[] =>
+    (Array.isArray(arr) ? arr : []).map(reactionEmojiOf).filter((x: string | undefined): x is string => !!x);
+  const oldSet = list(raw.old_reaction);
+  const newSet = list(raw.new_reaction);
+  const added = newSet.filter((e) => !oldSet.includes(e));
+  const removed = oldSet.filter((e) => !newSet.includes(e));
+  if (added.length === 0 && removed.length === 0) return null;
+  return {
+    chatId: raw.chat.id,
+    chatType: raw.chat.type ?? "private",
+    chatTitle: raw.chat.title,
+    messageId: raw.message_id,
+    userId: raw.user?.id ?? raw.actor_chat?.id,
+    userName: senderName(raw.user ?? raw.actor_chat),
+    dateMs: (raw.date ?? 0) * 1000,
+    added,
+    removed,
+  };
 }
 
 export function describeFormFields(fields: FormField[]): string {

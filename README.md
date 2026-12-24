@@ -46,6 +46,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   (вопросы) → карточка тоже только в приватные чаты + ответ текстом (одно поле — весь
   текст, несколько — строки `ключ: значение`), после ответа/отмены карточка удаляется;
   `session.execution.failed` → сообщение об ошибке в origin.
+- **Реакции пользователей**: `message_reaction` (поставленные/снятые эмодзи, кастомные
+  эмодзи) подписаны в `allowed_updates`, но агента не будят — пишутся в архив как события
+  (`direction: "reaction"`, кто/chat/message_id/+emoji/−emoji) и видны через
+  `telegram_history` / `telegram_search`.
 - **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
   409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
   idle-эвикшена location).

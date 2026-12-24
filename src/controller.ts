@@ -13,6 +13,7 @@ import {
   markdownToHtml,
   parseFormAnswer,
   parseTgMessage,
+  parseTgReaction,
   shortenForCard,
   splitText,
   type InboundMessage,
@@ -337,6 +338,7 @@ export class TgAgent {
     if (u.message) return this.handleMessage(u.message);
     if (u.edited_message) return;
     if (u.callback_query) return this.handleCallback(u.callback_query);
+    if (u.message_reaction) return this.handleReaction(u.message_reaction);
     if (u.my_chat_member) {
       const m = u.my_chat_member;
       const st = m.new_chat_member?.status;
@@ -348,6 +350,31 @@ export class TgAgent {
 
   private isApproved(chatId: number | undefined): boolean {
     return chatId !== undefined && !!this.access[String(chatId)];
+  }
+
+  /** User reactions (message_reaction update): archive only, never wake the agent. */
+  private async handleReaction(raw: any): Promise<void> {
+    const r = parseTgReaction(raw);
+    if (!r) return;
+    const entry = this.access[String(r.chatId)];
+    if (!entry) return; // unapproved chat: ignore
+    entry.lastUsed = Date.now();
+    const summary = [
+      r.added.length ? `+${r.added.join(" ")}` : "",
+      r.removed.length ? `−${r.removed.join(" ")}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    this.archive.append({
+      chatId: r.chatId,
+      messageId: r.messageId,
+      ts: r.dateMs || Date.now(),
+      direction: "reaction",
+      userId: r.userId,
+      userName: r.userName,
+      text: summary,
+      reaction: { added: r.added, removed: r.removed },
+    });
   }
 
   private approvedChats(): Access[] {

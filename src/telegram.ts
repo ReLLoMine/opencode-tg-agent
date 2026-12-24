@@ -75,7 +75,7 @@ export class TelegramApi {
       {
         offset,
         timeout: timeoutSec,
-        allowed_updates: allowed ?? ["message", "edited_message", "callback_query", "my_chat_member"],
+        allowed_updates: allowed ?? ["message", "edited_message", "callback_query", "my_chat_member", "message_reaction"],
       },
       signal,
     );
