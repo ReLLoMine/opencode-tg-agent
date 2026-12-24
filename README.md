@@ -61,6 +61,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 2. Создай токен бота у [@BotFather](https://t.me/BotFather) и положи его в файл с
    правами `600` (например `~/.config/opencode/tg-agent-token`) или задай
    `TG_AGENT_BOT_TOKEN` в окружении OpenCode.
+   **Для групп:** в BotFather (`/mybots` → бот → Bot Settings → **Group Privacy**) privacy
+   нужно **выключить** — иначе Telegram доставляет боту только команды, упоминания и reply
+   на его сообщения, и `groupPolicy: "all"` (видеть все сообщения группы) не сработает.
+   Включённый Group Privacy = режим только `addressed`.
 3. Заведи **отдельную пилот-локацию** (например `~/Assistant`), чтобы плагин не
    грузился во все проекты сразу: положи туда `.opencode/opencode.jsonc` и агента
    `.opencode/agents/copilot.md` (примеры — в [`examples/`](examples/)).
