@@ -10,6 +10,7 @@ import {
   markdownToHtml,
   parseFormAnswer,
   parseTgMessage,
+  shortenForCard,
   splitText,
 } from "../src/pure.ts";
 import { MessageArchive } from "../src/archive.ts";
@@ -182,6 +183,14 @@ test("describeFormFields skips hidden and external", () => {
   assert.match(s, /Yes=y/);
   assert.ok(!s.includes("secret"));
   assert.ok(!s.includes("oauth"));
+});
+
+test("shortenForCard keeps first lines and caps length with ellipsis", () => {
+  assert.equal(shortenForCard("a\nb\nc\nd\ne", 3, 300), "a\nb\nc…");
+  const long = shortenForCard("x".repeat(500), 3, 300);
+  assert.equal(long.length, 300);
+  assert.ok(long.endsWith("…"));
+  assert.equal(shortenForCard("one line", 3, 300), "one line");
 });
 
 test("markdownToHtml renders bold/italic/code/links and escapes html", () => {

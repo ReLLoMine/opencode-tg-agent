@@ -74,6 +74,15 @@ function mediaKindOfMessage(msg: any): string | undefined {
   return undefined;
 }
 
+/** Shorten a potentially huge command/resource for a compact card: first lines, capped by chars. */
+export function shortenForCard(text: string, maxLines = 3, maxChars = 300): string {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  let out = lines.slice(0, maxLines).join("\n");
+  if (lines.length > maxLines) out += "…";
+  if (out.length > maxChars) out = out.slice(0, maxChars - 1).trimEnd() + "…";
+  return out;
+}
+
 /** Collapse whitespace/newlines, neutralize double quotes and clip for a one-line reply quote. */
 export function normalizeReplyQuote(text: string, max = 250): string {
   const one = text.replace(/\s+/g, " ").trim().replace(/"/g, "'");

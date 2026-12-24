@@ -13,6 +13,7 @@ import {
   markdownToHtml,
   parseFormAnswer,
   parseTgMessage,
+  shortenForCard,
   splitText,
   type InboundMessage,
 } from "./pure.ts";
@@ -86,6 +87,7 @@ export class TgAgent {
   private queues = new Map<string, QueueItem[]>();
   private permissionCards = new Map<string, PermissionCard>();
   private permByRequest = new Map<string, string>();
+  private permissionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private forms = new Map<string, PendingForm>();
   private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
@@ -163,6 +165,8 @@ export class TgAgent {
     this.mediaGroups.clear();
     for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
     this.reactionTimers.clear();
+    for (const t of this.permissionTimers.values()) clearTimeout(t);
+    this.permissionTimers.clear();
     // Release the poller lease immediately so a reloaded instance takes over without waiting for TTL.
     if (this.leaseHeld) {
       this.leaseHeld = false;
@@ -712,18 +716,24 @@ export class TgAgent {
     if (data.startsWith("p:")) {
       const [, token, choice] = data.split(":");
       const card = this.permissionCards.get(token);
-      if (!card || card.settled) return void (await answer("Устарело."));
+      if (!card) {
+        // stale tap (e.g. plugin reloaded): remove the orphaned card bubble
+        const mid = Number(cb?.message?.message_id);
+        if (Number.isFinite(mid)) await this.api.deleteMessage(chatId, mid).catch(() => undefined);
+        return void (await answer("Устарело."));
+      }
+      if (card.settled) {
+        await this.deleteCards(card.cards);
+        return void (await answer("Устарело."));
+      }
       if (choice !== "once" && choice !== "always" && choice !== "reject") return void (await answer("Неизвестное действие."));
       try {
         await this.ctx.permission.reply({ sessionID: card.sessionID, requestID: card.requestID, decision: choice });
         card.settled = true;
-        const label = choice === "reject" ? "❌ Отклонено" : choice === "always" ? "♾ Разрешено всегда" : "✅ Разрешено один раз";
+        this.clearPermissionTimer(token);
         await answer("Готово");
-        for (const c of card.cards) {
-          await this.api
-            .editMessageText(c.chatId, c.messageId, await this.permissionText(card, label))
-            .catch(() => undefined);
-        }
+        // Remove every copy of the card instead of leaving a "resolved" bubble behind.
+        await this.deleteCards(card.cards);
       } catch (e) {
         await answer(`Ошибка: ${describeError(e)}`);
       }
@@ -893,11 +903,38 @@ export class TgAgent {
 
   // ------------------------------------------------------------ permissions
 
+  private privateChats(): Access[] {
+    return this.approvedChats().filter((c) => c.kind === "private");
+  }
+
+  private async deleteCards(cards: CardRef[]): Promise<void> {
+    for (const c of cards) {
+      await this.api.deleteMessage(c.chatId, c.messageId).catch(() => undefined);
+    }
+  }
+
+  private clearPermissionTimer(token: string): void {
+    const t = this.permissionTimers.get(token);
+    if (t) {
+      clearTimeout(t);
+      this.permissionTimers.delete(token);
+    }
+  }
+
+  private async expirePermissionCard(token: string): Promise<void> {
+    this.permissionTimers.delete(token);
+    const card = this.permissionCards.get(token);
+    if (!card || card.settled) return;
+    card.settled = true;
+    await this.deleteCards(card.cards);
+  }
+
   private async permissionText(card: PermissionCard, suffix?: string): Promise<string> {
+    const brief = card.resources.length ? shortenForCard(card.resources.join("\n"), 3, 300) : "";
     const head = [
       "🔐 Запрос разрешения",
       `Действие: ${card.action}`,
-      ...(card.resources.length ? [`Ресурсы:\n${card.resources.map((r) => "• " + r).join("\n")}`] : []),
+      ...(brief ? [`Суть:\n${brief}`] : []),
     ].join("\n");
     return suffix ? `${head}\n\n${suffix}` : head;
   }
@@ -935,13 +972,19 @@ export class TgAgent {
       { text: "❌ Отклонить", callback_data: `p:${token}:reject` },
     ]];
     const text = await this.permissionText(card);
-    for (const target of this.approvedChats().slice(0, 10)) {
+    // Permission cards are private-chat only: never spam approved groups with system requests.
+    for (const target of this.privateChats().slice(0, 10)) {
       try {
         const sent = await this.api.sendMessage(target.chatId, text, { keyboard });
         card.cards.push({ chatId: target.chatId, messageId: sent.message_id });
       } catch {
         // ignore
       }
+    }
+    if (!card.settled && this.cfg.permissionCardTtlMs > 0) {
+      const timer = setTimeout(() => void this.expirePermissionCard(token), this.cfg.permissionCardTtlMs);
+      timer.unref?.();
+      this.permissionTimers.set(token, timer);
     }
   }
 
@@ -950,13 +993,11 @@ export class TgAgent {
     const token = this.permByRequest.get(requestID);
     if (!token) return;
     const card = this.permissionCards.get(token);
-    if (!card || card.settled) return;
+    if (!card) return;
+    this.clearPermissionTimer(token);
     card.settled = true;
-    const reply = String(d.reply ?? d.decision ?? "?");
-    const label = reply === "reject" ? "❌ Отклонено" : reply === "always" ? "♾ Разрешено всегда" : "✅ Разрешено";
-    for (const c of card.cards) {
-      await this.api.editMessageText(c.chatId, c.messageId, await this.permissionText(card, label)).catch(() => undefined);
-    }
+    // Answered from TUI/another side (or already settled): remove every copy of the card.
+    await this.deleteCards(card.cards);
   }
 
   // ------------------------------------------------------------------ forms
@@ -986,7 +1027,8 @@ export class TgAgent {
         : `Ответьте текстом, по строке на поле:\nключ: значение`;
     const text = `❓ ${title}${desc}${fieldLines ? "\n\n" + fieldLines : ""}\n\n${hint}`;
     const cards: CardRef[] = [];
-    for (const target of this.approvedChats().slice(0, 10)) {
+    // Form cards are private-chat only, like permission cards.
+    for (const target of this.privateChats().slice(0, 10)) {
       try {
         const sent = await this.api.sendMessage(target.chatId, text);
         cards.push({ chatId: target.chatId, messageId: sent.message_id });
@@ -1020,9 +1062,7 @@ export class TgAgent {
       return true;
     }
     this.forms.delete(form.formID);
-    for (const c of form.cards) {
-      await this.api.editMessageText(c.chatId, c.messageId, `❓ ${form.title}\n\n✅ Ответ отправлен`).catch(() => undefined);
-    }
+    await this.deleteCards(form.cards);
     return true;
   }
 
@@ -1031,10 +1071,8 @@ export class TgAgent {
     const form = this.forms.get(formID);
     if (!form) return;
     this.forms.delete(formID);
-    const label = type === "form.replied" ? "✅ Отвечено" : "⏹ Отменено";
-    for (const c of form.cards) {
-      await this.api.editMessageText(c.chatId, c.messageId, `❓ ${form.title}\n\n${label}`).catch(() => undefined);
-    }
+    // Answered from TUI/another side, cancelled or timed out: remove all card copies.
+    await this.deleteCards(form.cards);
   }
 
   // --------------------------------------------------------------- outbound

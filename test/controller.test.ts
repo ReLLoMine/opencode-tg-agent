@@ -22,6 +22,7 @@ function makeHarness() {
     groupPolicy: "all",
     mediaGroupDelayMs: 5,
     passReactionTtlMs: 60_000,
+    permissionCardTtlMs: 600_000,
   };
   const sent: Array<{ chatId: number; text: string; opts: any }> = [];
   const edits: Array<{ chatId: number; messageId: number; text: string }> = [];
@@ -361,29 +362,87 @@ test("messages from another chat while busy are queued and started after finish"
   }
 });
 
-test("permission card is sent to approved chats and callback replies once", async () => {
+test("permission card goes only to private chats, is shortened, buttons work", async () => {
   const h = makeHarness();
   try {
+    const longCmd = "set -e\ncd /srv/app\necho " + "x".repeat(500) + "\nrm -rf /tmp/x\nfinal line";
     await h.agent.handleEvent({
       type: "permission.asked",
-      data: { id: "req1", sessionID: "s1", action: "shell", resources: ["rm -rf /tmp/x"] },
+      data: { id: "req1", sessionID: "s1", action: "shell", resources: [longCmd] },
     });
-    const card = h.sent.find((s) => /Запрос разрешения/.test(s.text) && s.chatId === -100);
-    assert.ok(card);
-    const cb = card!.opts.keyboard[0][0].callback_data as string;
-    assert.match(cb, /^p:[A-Za-z0-9]+:once$/);
-    const token = cb.split(":")[1];
+    const cards = h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(cards.length, 1);
+    const card = cards[0];
+    assert.equal(card.chatId, 200); // private chat only
+    assert.equal(h.sent.some((s) => s.chatId === -100), false); // group must NOT receive it
+    assert.match(card.text, /Действие: shell/);
+    assert.match(card.text, /set -e\ncd \/srv\/app\necho x+…/);
+    assert.ok(!card.text.includes("final line"));
+    assert.ok(!card.text.includes("rm -rf"));
+    assert.ok(card.text.length < 420, `card too long: ${card.text.length}`);
+    const keyboard = card.opts.keyboard;
+    assert.match(keyboard[0][0].callback_data, /^p:[A-Za-z0-9]+:once$/);
+    assert.match(keyboard[0][1].callback_data, /:always$/);
+    assert.match(keyboard[0][2].callback_data, /:reject$/);
+    const token = (keyboard[0][0].callback_data as string).split(":")[1];
     await h.agent.handleCallback({ id: "c1", data: `p:${token}:once`, message: { chat: { id: 200 } } });
     assert.deepEqual(h.permReplies, [{ sessionID: "s1", requestID: "req1", decision: "once" }]);
     await h.agent.handleCallback({ id: "c2", data: `p:${token}:once`, message: { chat: { id: 200 } } });
     assert.equal(h.permReplies.length, 1);
-    assert.ok(h.edits.some((e) => /Разрешено один раз/.test(e.text)));
+    // resolved card is deleted from the chat, not left as an "allowed" bubble
+    assert.ok(h.deleted.some((d) => d.chatId === 200));
+    assert.equal(h.edits.some((e) => /Разрешено один раз/.test(e.text)), false);
   } finally {
     h.cleanup();
   }
 });
 
-test("form.created shows fields and next text answers the form instead of prompting", async () => {
+test("permission card is deleted when answered from another side (permission.replied) and on stale taps", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req2", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.sent.filter((s) => /Запрос разрешения/.test(s.text)).length, 1);
+    await h.agent.handleEvent({
+      type: "permission.replied",
+      data: { sessionID: "s1", requestID: "req2", reply: "once" },
+    });
+    assert.ok(h.deleted.some((d) => d.chatId === 200));
+    assert.equal(h.edits.length, 0);
+
+    // stale tap for an unknown token: the clicked bubble itself is removed
+    h.deleted.length = 0;
+    await h.agent.handleCallback({
+      id: "c3",
+      data: "p:unknwn:once",
+      message: { chat: { id: 200 }, message_id: 777 },
+    });
+    assert.deepEqual(h.deleted, [{ chatId: 200, messageId: 777 }]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("permission card is removed by timeout (permissionCardTtlMs)", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.permissionCardTtlMs = 25;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req3", sessionID: "s1", action: "shell", resources: ["pwd"] },
+    });
+    assert.equal(h.deleted.length, 0);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(h.deleted.some((d) => d.chatId === 200));
+    assert.equal(h.agent.permissionTimers.size, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("form.created shows fields only in private chats and next text answers the form", async () => {
   const h = makeHarness();
   try {
     await h.agent.handleEvent({
@@ -397,10 +456,29 @@ test("form.created shows fields and next text answers the form instead of prompt
         },
       },
     });
-    assert.ok(h.sent.some((s) => /Deploy target/.test(s.text) && /region/.test(s.text)));
-    await h.agent.handleMessage(h.msg(-100, 7, "us-east-1"));
+    assert.ok(h.sent.some((s) => s.chatId === 200 && /Deploy target/.test(s.text) && /region/.test(s.text)));
+    assert.equal(h.sent.some((s) => s.chatId === -100), false); // no form cards in groups
+    await h.agent.handleMessage(h.msg(200, 7, "us-east-1"));
     assert.equal(h.prompts.length, 0);
     assert.deepEqual(h.formReplies, [{ sessionID: "s1", formID: "form1", answer: { region: "us-east-1" } }]);
+    assert.ok(h.deleted.some((d) => d.chatId === 200)); // form card removed after answer
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("form card is deleted when the form is answered or cancelled elsewhere", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: {
+        form: { id: "form2", sessionID: "s1", title: "Confirm?", fields: [{ key: "ok", type: "boolean", required: true }] },
+      },
+    });
+    await h.agent.handleEvent({ type: "form.cancelled", data: { id: "form2", sessionID: "s1" } });
+    assert.ok(h.deleted.some((d) => d.chatId === 200));
+    assert.equal(h.edits.length, 0);
   } finally {
     h.cleanup();
   }

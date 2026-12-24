@@ -17,6 +17,7 @@ export interface AgentConfig {
   groupPolicy: "all" | "addressed";
   mediaGroupDelayMs: number;
   passReactionTtlMs: number;
+  permissionCardTtlMs: number;
 }
 
 export function expandHome(p: string): string {
@@ -75,5 +76,6 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     groupPolicy: opts.groupPolicy === "addressed" ? "addressed" : "all",
     mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
     passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
+    permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
   };
 }
