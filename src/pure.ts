@@ -144,10 +144,31 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaName = msg.document.file_name;
     mediaMime = msg.document.mime_type;
     mediaSize = msg.document.file_size;
-  } else if (msg.voice) media = "voice";
-  else if (msg.audio) media = "audio";
-  else if (msg.video) media = "video";
-  else if (msg.sticker) media = "sticker";
+  } else if (msg.video) {
+    media = "video";
+    mediaFileId = msg.video.file_id;
+    mediaName = msg.video.file_name || `video_${msg.message_id}.mp4`;
+    mediaMime = msg.video.mime_type || "video/mp4";
+    mediaSize = msg.video.file_size;
+  } else if (msg.video_note) {
+    media = "video_note";
+    mediaFileId = msg.video_note.file_id;
+    mediaName = `video_note_${msg.message_id}.mp4`;
+    mediaMime = "video/mp4";
+    mediaSize = msg.video_note.file_size;
+  } else if (msg.voice) {
+    media = "voice";
+    mediaFileId = msg.voice.file_id;
+    mediaName = `voice_${msg.message_id}.ogg`;
+    mediaMime = msg.voice.mime_type || "audio/ogg";
+    mediaSize = msg.voice.file_size;
+  } else if (msg.audio) {
+    media = "audio";
+    mediaFileId = msg.audio.file_id;
+    mediaName = msg.audio.file_name || `audio_${msg.message_id}.mp3`;
+    mediaMime = msg.audio.mime_type || "audio/mpeg";
+    mediaSize = msg.audio.file_size;
+  } else if (msg.sticker) media = "sticker";
   const text = (msg.text ?? msg.caption ?? "").toString();
   const reply = msg.reply_to_message;
   let replyToAuthor: string | undefined;

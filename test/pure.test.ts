@@ -236,6 +236,31 @@ test("markdownToHtml renders bold/italic/code/links and escapes html", () => {
   assert.match(code, /<pre><code>const a = 1 &lt; 2;<\/code><\/pre>/);
 });
 
+test("parseTgMessage extracts video / video_note / voice / audio file info", () => {
+  const base = { chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 10, date: 1 };
+  const video = parseTgMessage({
+    ...base,
+    video: { file_id: "vid1", file_name: "clip.mp4", mime_type: "video/mp4", file_size: 1234 },
+  })!;
+  assert.equal(video.media, "video");
+  assert.equal(video.mediaFileId, "vid1");
+  assert.equal(video.mediaName, "clip.mp4");
+  assert.equal(video.mediaSize, 1234);
+  const note = parseTgMessage({ ...base, message_id: 11, video_note: { file_id: "vn1", file_size: 50 } })!;
+  assert.equal(note.media, "video_note");
+  assert.equal(note.mediaFileId, "vn1");
+  assert.equal(note.mediaName, "video_note_11.mp4");
+  const voice = parseTgMessage({ ...base, message_id: 12, voice: { file_id: "vo1", mime_type: "audio/ogg", file_size: 99 } })!;
+  assert.equal(voice.media, "voice");
+  assert.equal(voice.mediaFileId, "vo1");
+  assert.equal(voice.mediaName, "voice_12.ogg");
+  assert.equal(voice.mediaMime, "audio/ogg");
+  const audio = parseTgMessage({ ...base, message_id: 13, audio: { file_id: "au1", file_name: "song.mp3", file_size: 500 } })!;
+  assert.equal(audio.media, "audio");
+  assert.equal(audio.mediaFileId, "au1");
+  assert.equal(audio.mediaName, "song.mp3");
+});
+
 test("parseTgMessage extracts media file info", () => {
   const p = parseTgMessage({
     chat: { id: 1, type: "private" },

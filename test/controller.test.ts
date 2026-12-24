@@ -48,7 +48,11 @@ function makeHarness() {
     setReaction: async (chatId: number, messageId: number, emoji: string) => {
       reactions.push({ chatId, messageId, emoji });
     },
-    getFile: async (fileId: string) => ({ file_id: fileId, file_path: `photos/${fileId}.jpg`, file_size: 4 }),
+    fileCalls: [] as string[],
+    getFile: async (fileId: string) => {
+      api.fileCalls.push(fileId);
+      return { file_id: fileId, file_path: `files/${fileId}`, file_size: 4 };
+    },
     downloadFile: async () => new Uint8Array([1, 2, 3, 4]),
   };
   const prompts: any[] = [];
@@ -625,6 +629,45 @@ test("message_reaction updates are archived (who/emoji/removal) and never trigge
       },
     });
     assert.equal(h.archive.read({ chatId: 999 }).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("video and voice are downloaded to media dir and passed as path + digest command", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(
+      h.msg(-100, 70, "", {
+        video: { file_id: "vid1", file_name: "clip.mp4", mime_type: "video/mp4", file_size: 12345 },
+      }),
+    );
+    assert.equal(h.prompts.length, 1);
+    const p = h.prompts[0];
+    assert.equal(p.files, undefined); // video is not attached as model file: agent works via shell path
+    assert.match(p.text, /\[вложение video: .*_clip\.mp4/);
+    assert.match(p.text, /разбор: python3 ".*video_digest\.py"/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(
+      h.msg(200, 71, "", { voice: { file_id: "vo1", mime_type: "audio/ogg", file_size: 1000 } }),
+    );
+    assert.equal(h.prompts.length, 2);
+    assert.equal(h.prompts[1].files, undefined);
+    assert.match(h.prompts[1].text, /\[вложение voice: .*_voice_71\.ogg/);
+    assert.match(h.prompts[1].text, /video_digest\.py/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // >20 MB (Bot API getFile limit): skipped with a note, no download attempted
+    h.api.fileCalls.length = 0;
+    await h.agent.handleMessage(
+      h.msg(-100, 72, "", {
+        video: { file_id: "huge1", file_name: "huge.mp4", mime_type: "video/mp4", file_size: 30 * 1024 * 1024 },
+      }),
+    );
+    assert.equal(h.prompts.length, 3);
+    assert.match(h.prompts[2].text, /\[вложение video пропущено: 30\.0 МБ > 20 МБ/);
+    assert.deepEqual(h.api.fileCalls, []);
   } finally {
     h.cleanup();
   }

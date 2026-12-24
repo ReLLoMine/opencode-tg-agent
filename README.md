@@ -112,6 +112,37 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `passReactionTtlMs` | 5000 | через сколько мс снимать 👍 после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
 | `permissionCardTtlMs` | 600000 | через сколько мс удалять неотвеченную permission-карточку из приватных чатов (0 — не удалять) |
 
+## Видео, голосовые и ссылки
+
+Входящие `video` / `video_note` / `voice` / `audio` (и `photo` / `document`) скачиваются через
+`getFile` в `.../tg-agent/media/` (лимит Bot API ~20 МБ; большие пропускаются с пометкой в
+промпте). Фото/документы прикладываются как `files`, а для видео/голосовых в текст промпта
+добавляется путь к файлу и готовая команда разбора:
+
+```sh
+python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-frames 16]
+    [--scene-threshold 0.2] [--whisper-model base|small] [--no-whisper]
+    [--max-height 720] [--max-duration 900] [--max-size-mb 256]
+```
+
+Скрипт (`ffprobe`/`ffmpeg`, Python stdlib) делает в `--out` (по умолчанию `<файл>.digest`):
+`digest.md` («таймкод — реплика — [кадр файл]»), кадры по сетке раз в N сек + по смене
+сцен (`frames/`), контактный лист `contact_sheet.jpg` (JPEG-сетка до 16 кадров) и при
+наличии `faster-whisper` в `.tools/venv` — транскрипт с таймкодами (CPU, модель `base` по
+умолчанию). Если whisper/сеть/ffmpeg недоступны — дайджест просто получается без
+транскрипта/кадров.
+
+Для ссылок (YouTube и т.п.) скрипт **сначала** делает метаданные-пре-чек без скачивания
+(`yt-dlp --simulate --dump-json`): если длительность > `--max-duration` (по умолчанию 15 мин)
+или размер > `--max-size-mb` (256 МБ) — печатает агенту вердикт `СКИП: видео слишком длинное
+(X ч, лимит …) — не буду скачивать` и выходит, ничего не скачивая и ничего не отправляя в
+чат (решение об ответе принимает агент). Если в лимитах — качает `yt-dlp` (из PATH или
+`.tools/venv`) с ограничением `--max-height` и прогоняет тот же дайджест. В `.tools/venv`
+при отсутствии тулзы ставятся автоматически (`pip install yt-dlp faster-whisper`).
+
+Пример для агента: `python3 scripts/video_digest.py "/path/to/media/clip.mp4" --out /tmp/clip_digest`,
+потом ответ через `telegram_send_file` (contact_sheet) + `telegram_send` (дайджест).
+
 ## Команды бота
 
 `/help`, `/start`, `/chats`, `/pending`, `/new` (пересоздать сессию для всех чатов).

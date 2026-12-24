@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
@@ -38,6 +39,7 @@ const K_OFFSET = "tg.offset";
 const K_SESSION = "tg.session";
 const K_LEASE = "tg.lease";
 const LEASE_TTL_MS = 90_000;
+const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio"]);
 
 const HELP = [
   "Агент в Telegram. Просто напиши сообщение в этот чат — оно уйдёт агенту.",
@@ -464,17 +466,28 @@ export class TgAgent {
       if (consumed) return;
     }
 
-    let files: FileRef[] | undefined;
-    if (m.media && m.mediaFileId && (m.media === "photo" || m.media === "document")) {
-      const dl = await this.downloadInboundMedia(m);
-      if (dl) files = [dl.file];
-      else await this.sendText(m.chatId, "⚠️ Не удалось скачать вложение.");
+    let files: FileRef[] = [];
+    const mediaNotes: string[] = [];
+    if (m.media) {
+      if (m.mediaFileId && DOWNLOADABLE_MEDIA.has(m.media)) {
+        const res = await this.fetchInboundMedia(m);
+        if ("skipped" in res) {
+          mediaNotes.push(`[вложение ${m.media} пропущено: ${res.skipped}]`);
+        } else if (m.media === "photo" || m.media === "document") {
+          files.push(res.file);
+        } else {
+          const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
+          mediaNotes.push(
+            `[вложение ${m.media}: ${res.path}${mb}; разбор: python3 "${this.digestScriptPath()}" "${res.path}"]`,
+          );
+        }
+      } else if (!text) {
+        await this.sendText(m.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
+        return;
+      }
     }
-    if (!text && !(files && files.length > 0)) {
-      if (m.media) await this.sendText(m.chatId, "Поддерживаются текст, фото и документы.");
-      return;
-    }
-    const agentText = text || `(вложение: ${m.media}${m.mediaName ? " " + m.mediaName : ""})`;
+    if (!text && files.length === 0 && mediaNotes.length === 0) return;
+    const agentText = [text || (files.length ? "(вложения)" : `(вложение: ${m.media})`), ...mediaNotes].join("\n");
 
     const { addressed, reason: addressedReason } = this.computeAddressing(m, text);
     if (this.isGroup(m) && this.cfg.groupPolicy === "addressed" && !addressed) return;
@@ -561,20 +574,29 @@ export class TgAgent {
     if (!entry) return;
 
     const files: FileRef[] = [];
+    const mediaNotes: string[] = [];
     for (const mm of msgs) {
-      if (mm.media && mm.mediaFileId && (mm.media === "photo" || mm.media === "document")) {
-        const dl = await this.downloadInboundMedia(mm);
-        if (dl) files.push(dl.file);
+      if (!mm.media || !mm.mediaFileId || !DOWNLOADABLE_MEDIA.has(mm.media)) continue;
+      const res = await this.fetchInboundMedia(mm);
+      if ("skipped" in res) {
+        mediaNotes.push(`[вложение ${mm.media} пропущено: ${res.skipped}]`);
+      } else if (mm.media === "photo" || mm.media === "document") {
+        files.push(res.file);
+      } else {
+        const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
+        mediaNotes.push(
+          `[вложение ${mm.media}: ${res.path}${mb}; разбор: python3 "${this.digestScriptPath()}" "${res.path}"]`,
+        );
       }
     }
     const captions = msgs.map((x) => x.text.trim()).filter(Boolean);
     const text = captions.join("\n");
     const kinds = [...new Set(msgs.map((x) => x.media).filter(Boolean))].join("/");
-    const agentText = text || `(вложения: ${msgs.length} ${kinds || "файлов"})`;
+    const agentText = [text || `(вложения: ${msgs.length} ${kinds || "файлов"})`, ...mediaNotes].join("\n");
     const { addressed, reason } = this.computeAddressing(first, text);
     if (this.isGroup(first) && this.cfg.groupPolicy === "addressed" && !addressed) return;
-    if (files.length === 0 && !text) {
-      await this.sendText(first.chatId, "Поддерживаются текст, фото и документы.");
+    if (files.length === 0 && mediaNotes.length === 0 && !text) {
+      await this.sendText(first.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
       return;
     }
     const origin: Origin = {
@@ -596,13 +618,30 @@ export class TgAgent {
     await this.saveAccess();
   }
 
-  private async downloadInboundMedia(m: InboundMessage): Promise<{ file: FileRef; path: string } | undefined> {
-    if (!m.mediaFileId) return undefined;
+  private digestScriptPath(): string {
+    try {
+      return fileURLToPath(new URL("../scripts/video_digest.py", import.meta.url));
+    } catch {
+      return "scripts/video_digest.py";
+    }
+  }
+
+  private async fetchInboundMedia(
+    m: InboundMessage,
+  ): Promise<{ file: FileRef; path: string; size: number } | { skipped: string }> {
+    const LIMIT = 20 * 1024 * 1024;
+    if (!m.mediaFileId) return { skipped: "нет file_id" };
+    if (m.mediaSize && m.mediaSize > LIMIT) {
+      return { skipped: `${(m.mediaSize / 1048576).toFixed(1)} МБ > 20 МБ (лимит Bot API)` };
+    }
     try {
       const info = await this.api.getFile(m.mediaFileId);
-      if (!info?.file_path) return undefined;
+      if (!info?.file_path) return { skipped: "Telegram не вернул file_path" };
+      if (info.file_size && info.file_size > LIMIT) {
+        return { skipped: `${(info.file_size / 1048576).toFixed(1)} МБ > 20 МБ (лимит Bot API)` };
+      }
       const bytes = await this.api.downloadFile(info.file_path, this.aborter.signal);
-      if (bytes.length > 20 * 1024 * 1024) return undefined;
+      if (bytes.length > LIMIT) return { skipped: "файл больше 20 МБ (лимит Bot API)" };
       const dir = join(dirname(this.cfg.archiveFile), "media");
       mkdirSync(dir, { recursive: true });
       const rawName = m.mediaName || `file_${m.messageId}`;
@@ -617,10 +656,10 @@ export class TgAgent {
         media: m.media,
         mediaPath: path,
       });
-      return { file: { uri: `file://${path}`, name: rawName }, path };
+      return { file: { uri: `file://${path}`, name: rawName }, path, size: bytes.length };
     } catch (e) {
       this.warn("media download failed:", describeError(e));
-      return undefined;
+      return { skipped: `ошибка скачивания: ${describeError(e)}` };
     }
   }
 
