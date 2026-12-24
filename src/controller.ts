@@ -389,8 +389,10 @@ export class TgAgent {
 
   private async handleMessage(raw: any): Promise<void> {
     const m = parseTgMessage(raw);
-    if (!m || m.fromIsBot) return;
+    if (!m) return;
     if (!this.isApproved(m.chatId)) {
+      // Other bots never create access requests for unknown chats.
+      if (m.fromIsBot) return;
       await this.requestAccess({
         id: m.chatId,
         type: m.chatType,
@@ -507,6 +509,7 @@ export class TgAgent {
       addressed,
       addressedReason,
       botUsername: this.botUsername,
+      ...(m.fromIsBot ? { senderIsBot: true } : {}),
       ...(m.replyTo !== undefined
         ? { reply: { messageId: m.replyTo, author: m.replyToAuthor, text: m.replyToText ?? "" } }
         : {}),
@@ -614,6 +617,7 @@ export class TgAgent {
       addressed,
       addressedReason: reason,
       botUsername: this.botUsername,
+      ...(first.fromIsBot ? { senderIsBot: true } : {}),
       ...(first.replyTo !== undefined
         ? { reply: { messageId: first.replyTo, author: first.replyToAuthor, text: first.replyToText ?? "" } }
         : {}),

@@ -234,6 +234,7 @@ export function buildPromptText(origin: Origin, text: string): string {
   const addr = origin.addressed === undefined ? "" : ` addressed="${origin.addressed ? "yes" : "no"}"`;
   const why = origin.addressedReason ? ` reason="${origin.addressedReason}"` : "";
   const bot = origin.botUsername ? ` bot="@${origin.botUsername}"` : "";
+  const senderBot = origin.senderIsBot ? ` sender_is_bot="true"` : "";
   const note =
     origin.addressed === false
       ? `\n[note: сообщение в групповом чате не адресовано тебе явно (нет упоминания @${origin.botUsername ?? "бота"} и это не ответ на твоё сообщение). Если это обычный разговор людей не про тебя — вызови telegram_pass().]\n`
@@ -242,7 +243,7 @@ export function buildPromptText(origin: Origin, text: string): string {
     ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${origin.reply.author.replace(/"/g, "'")}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
     : "";
   return (
-    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${reply}${thread}${addr}${why}${bot}]\n` +
+    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${reply}${thread}${addr}${why}${bot}]\n` +
     replyLine +
     `${text}\n` +
     `[/telegram]\n` +

@@ -100,6 +100,16 @@ test("parseTgMessage extracts reply snapshot: author, text/caption, media type, 
   assert.equal(noAuthor.replyToAuthor, undefined);
 });
 
+test("buildPromptText marks messages sent by other bots", () => {
+  const text = buildPromptText(
+    { chatId: 1, alias: "me", userId: 555, userName: "Liya (@liya_bot)", messageId: 10, senderIsBot: true },
+    "привет от бота",
+  );
+  assert.match(text, /sender="Liya \(@liya_bot\) \(id=555\)" sender_is_bot="true"/);
+  const human = buildPromptText({ chatId: 1, alias: "me", userId: 2, messageId: 11 }, "от человека");
+  assert.ok(!human.includes("sender_is_bot"));
+});
+
 test("buildPromptText carries reply_to quote line when replying", () => {
   const text = buildPromptText(
     {

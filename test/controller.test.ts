@@ -446,6 +446,47 @@ test("repeated updates from an unapproved chat produce only one access request a
   }
 });
 
+test("messages from other bots in approved chats are archived and reach the agent (no loops)", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage({
+      chat: { id: 200, type: "private", title: "Me" },
+      from: { id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" },
+      message_id: 80,
+      date: Math.floor(Date.now() / 1000),
+      text: "Отчёт Лии: всё готово",
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /sender="Liya \(@liya_bot\) \(id=555\)"/);
+    assert.match(h.prompts[0].text, /sender_is_bot="true"/);
+    assert.match(h.prompts[0].text, /Отчёт Лии: всё готово/);
+    const hist = h.archive.read({ chatId: 200 });
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].text, "Отчёт Лии: всё готово");
+
+    // no automatic reply / loop: without explicit telegram_send the turn produces no Telegram messages
+    await h.agent.handleEvent({ type: "session.text.ended", data: { sessionID: "s1", text: "не отправлять" } });
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    assert.equal(h.sent.length, 0);
+    assert.ok(h.reactions.some((r) => r.emoji === ""));
+
+    // bot messages from unapproved chats are ignored (no access request, no prompt)
+    await h.agent.handleMessage({
+      chat: { id: 777, type: "private" },
+      from: { id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" },
+      message_id: 81,
+      date: Math.floor(Date.now() / 1000),
+      text: "чужая",
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.sent.length, 0);
+    assert.equal(Object.keys(h.agent.pending).length, 0);
+    assert.equal(h.agent.isApproved(777), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("messages from another chat while busy are queued and started after finish", async () => {
   const h = makeHarness();
   try {

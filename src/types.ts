@@ -36,6 +36,7 @@ export interface Origin {
   addressed?: boolean;
   addressedReason?: string;
   botUsername?: string;
+  senderIsBot?: boolean;
   reply?: { messageId: number; author?: string; text: string };
 }
 
