@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "copilot",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-tg-agent",
+      "options": {
+        "tokenFile": "~/.config/opencode/tg-agent-token",
+        "agent": "copilot",
+        "sessionTitle": "Telegram Agent"
+      }
+    }
+  ]
+}

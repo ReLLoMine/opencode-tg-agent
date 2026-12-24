@@ -1,0 +1,79 @@
+import { readFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+
+export interface AgentConfig {
+  token: string;
+  apiBase: string;
+  tokenFile?: string;
+  chatIDs: number[];
+  agent?: string;
+  sessionTitle: string;
+  archiveFile: string;
+  keepAliveMs: number;
+  startupGraceMs: number;
+  editIntervalMs: number;
+  pollTimeoutSec: number;
+  groupPolicy: "all" | "addressed";
+  mediaGroupDelayMs: number;
+  passReactionTtlMs: number;
+}
+
+export function expandHome(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return join(homedir(), p.slice(2));
+  return p;
+}
+
+function absPath(p: string, base: string): string {
+  const e = expandHome(p);
+  return isAbsolute(e) ? e : resolve(base, e);
+}
+
+function readTokenFile(path: string): string {
+  if (!existsSync(path)) throw new Error(`tg-agent: token file not found: ${path}`);
+  const raw = readFileSync(path, "utf8");
+  const token = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!token) throw new Error(`tg-agent: token file is empty: ${path}`);
+  return token;
+}
+
+export function loadConfig(options: Record<string, unknown>, locationDir: string): AgentConfig {
+  const opts = options ?? {};
+  const env = typeof opts.env === "object" && opts.env ? (opts.env as Record<string, string>) : process.env;
+  const tokenFile = typeof opts.tokenFile === "string" && opts.tokenFile ? absPath(opts.tokenFile, locationDir) : undefined;
+  let token = typeof env.TG_AGENT_BOT_TOKEN === "string" ? env.TG_AGENT_BOT_TOKEN.trim() : "";
+  if (!token && typeof opts.token === "string") token = opts.token.trim();
+  if (!token && tokenFile) token = readTokenFile(tokenFile);
+  if (!token) throw new Error("tg-agent: no bot token (set TG_AGENT_BOT_TOKEN or options.tokenFile)");
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(token)) throw new Error("tg-agent: token format looks invalid");
+
+  const stateHome = env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  const archiveDefault = join(stateHome, "opencode", "tg-agent", "archive.jsonl");
+
+  const chatIDs = Array.isArray(opts.chatIDs)
+    ? opts.chatIDs.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+    : typeof opts.chatIDs === "string"
+      ? opts.chatIDs.split(/[,\s]+/).map((v) => Number(v)).filter((v) => Number.isFinite(v))
+      : [];
+
+  return {
+    token,
+    tokenFile,
+    apiBase: (typeof opts.apiBase === "string" && opts.apiBase.trim()) || env.TG_AGENT_API_BASE || "https://api.telegram.org",
+    chatIDs,
+    agent: typeof opts.agent === "string" && opts.agent ? opts.agent : undefined,
+    sessionTitle: typeof opts.sessionTitle === "string" && opts.sessionTitle ? opts.sessionTitle : "Telegram Agent",
+    archiveFile: typeof opts.archiveFile === "string" && opts.archiveFile ? absPath(opts.archiveFile, locationDir) : archiveDefault,
+    keepAliveMs: Number(opts.keepAliveMs) > 0 ? Number(opts.keepAliveMs) : 45 * 60_000,
+    startupGraceMs: Number(opts.startupGraceMs) >= 0 ? Number(opts.startupGraceMs) : 5_000,
+    editIntervalMs: Number(opts.editIntervalMs) > 0 ? Number(opts.editIntervalMs) : 1_200,
+    pollTimeoutSec: Number(opts.pollTimeoutSec) > 0 ? Number(opts.pollTimeoutSec) : 50,
+    groupPolicy: opts.groupPolicy === "addressed" ? "addressed" : "all",
+    mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
+    passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
+  };
+}

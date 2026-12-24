@@ -1,0 +1,145 @@
+import { Plugin } from "@opencode/plugin";
+import { loadConfig } from "./config.ts";
+import { TelegramApi } from "./telegram.ts";
+import { MessageArchive } from "./archive.ts";
+import { TgAgent } from "./controller.ts";
+
+/**
+ * OpenCode V2 server plugin.
+ *
+ * One pilot agent session shared by all approved Telegram chats.
+ * Trigger = incoming text message in any approved chat.
+ * Outbound = agent tools (telegram_send / telegram_pass), with a hybrid fallback:
+ * if the agent calls neither, the final text is sent back to the origin chat.
+ */
+export default Plugin.define({
+  id: "opencode-tg-agent",
+  async setup(ctx) {
+    const cfg = loadConfig(ctx.options as Record<string, unknown>, ctx.location.directory);
+    const api = new TelegramApi(cfg.apiBase, cfg.token);
+    const archive = new MessageArchive(cfg.archiveFile);
+    const agent = new TgAgent(ctx, cfg, api, archive);
+
+    const tools = await ctx.tool.transform((editor) => {
+      editor.namespace({
+        name: "telegram",
+        description: "Approved Telegram chats of the pilot agent: list chats, send messages, read/search history",
+      });
+
+      editor.add({
+        name: "chats",
+        description:
+          "List approved Telegram chats that the agent can read and send to (alias, chat_id, kind, title).",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "telegram", codemode: true },
+        execute: async () => ({ content: await agent.toolChats() }),
+      });
+
+      editor.add({
+        name: "send",
+        description:
+          'The ONLY way to reply in Telegram (Markdown supported). "to" can be "origin" (the chat that triggered ' +
+          'this turn), a chat alias from telegram_chats, a numeric chat_id, or "*" for all approved chats. ' +
+          "Call it every time you want to say something; you may call it several times per turn (e.g. first " +
+          "«сейчас подумаю…», then the result). Plain assistant text is NOT delivered to Telegram.",
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: 'Target: "origin", alias, numeric chat_id, or "*"' },
+            text: { type: "string", description: "Message text (plain text; long text is split at 4096 chars)" },
+            replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
+          },
+          required: ["text"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolSend(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "send_file",
+        description:
+          "Upload a local file (photo for png/jpg/webp up to 10 MB, otherwise document up to 50 MB) to an approved chat. " +
+          '"to" works like in telegram_send (default "origin"). Optional Markdown caption.',
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: 'Target: "origin", alias, numeric chat_id, or "*"' },
+            path: { type: "string", description: "Absolute path (or relative to the agent location) of the file" },
+            caption: { type: "string", description: "Optional caption (Markdown)" },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolSendFile(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "pass",
+        description:
+          "Explicitly choose not to answer in this turn (stay silent). Use when the message is not addressed to " +
+          "you or does not need a reply. The incoming message gets a thumbs-up reaction.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "telegram", codemode: true },
+        execute: async () => ({ content: agent.toolPass() }),
+      });
+
+      editor.add({
+        name: "history",
+        description:
+          "Read recent archived Telegram messages of an approved chat (default: the origin chat). " +
+          "Use beforeMessageId to page backwards.",
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            before: { type: "number", description: "Only messages with message_id below this value" },
+            limit: { type: "number", description: "How many messages (1-100, default 20)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolHistory(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "search",
+        description:
+          "Full-text substring search over the Telegram message archive (all approved chats, or one chat). " +
+          "All query terms must match; results are chronological.",
+        input: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Words to search for" },
+            chat: { type: "string", description: "Optional alias or chat_id to limit the search" },
+            limit: { type: "number", description: "Max hits (default 20)" },
+          },
+          required: ["query"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolSearch(input ?? {}) }),
+      });
+    });
+
+    const command = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "tg-approve",
+        description: "Approve a pending Telegram chat access request by its code",
+        execute: async ({ sessionID, prompt }) => {
+          const res = await agent.approveByCode(String((prompt as any)?.text ?? ""));
+          await ctx.session.synthetic({ sessionID, text: res }).catch(() => undefined);
+        },
+      });
+    });
+
+    await agent.start();
+
+    return async () => {
+      await agent.stop();
+      await command.dispose().catch(() => undefined);
+      await tools.dispose().catch(() => undefined);
+    };
+  },
+});

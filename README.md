@@ -1,0 +1,132 @@
+# opencode-tg-agent
+
+Telegram-мост для OpenCode V2: **одна сессия-пилот** на все одобренные Telegram-чаты.
+Пилот решает сам, куда отвечать и отвечать ли вообще; входящее сообщение в любом
+одобренном чате — единственный триггер.
+
+## Контракт
+
+- **Access**: `approved` чаты хранятся в `ctx.storage` (`tg.access`). Одобрение чата =
+  доверие чату целиком (отдельного allowlist пользователей нет). Новый чат/добавление
+  бота в группу → `pending`-заявка с кодом → карточка `[Одобрить] [Отклонить]` во все
+  одобренные чаты; бутстрап без чатов — `/tg-approve <код>` в OpenCode.
+- **Trigger**: текст (или caption) из одобренного чата. Сообщения старше старта плагина
+  (бэклог Telegram за простой) только архивируются, но не будят агента.
+- **Одна сессия**: `agentSessionID` — синглтон в `ctx.storage` (`tg.session`),
+  проверяется через `session.get` при старте; удалённая сессия пересоздаётся.
+  `/new` пересоздаёт её для всех чатов.
+- **Origin**: в prompt добавляется блок
+  `[telegram chat="work" chat_id=-100… title="…" sender="Vasya (@vasya)" msg_id=42 addressed="yes|no" reason="…" bot="@…"]`.
+  В личке `addressed="yes"`; в группе — `yes` только для `@упоминания` бота, reply на его
+  сообщение или команды (`mention` / `reply_to_bot` / `command`), иначе `no` + note с
+  просьбой вызвать `telegram_pass()`, если это разговор не про него. Опция
+  `groupPolicy: "all"` (по умолчанию — все сообщения будят агента, он сам решает) или
+  `"addressed"` (неадресованные в группе только архивируются, без вызова модели).
+- **Outbound — только инструментами** (namespace `telegram`), как `bash`; обычный
+  финальный текст хода в Telegram **не** проецируется:
+  - `telegram_send({to, text, replyTo?})` — текст с Markdown (→ Telegram HTML), можно
+    несколько сообщений за ход («сейчас подумаю…» → результат); `to`: `origin`, alias,
+    числовой chat_id или `*`;
+  - `telegram_send_file({to, path, caption?})` — фото (png/jpg/webp ≤10 МБ) или документ
+    (≤50 МБ) из локального файла;
+  - `telegram_pass()` — осознанно промолчать (👍 с автоснятием по `passReactionTtlMs`);
+  - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
+    `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
+    `~/.local/state/opencode/tg-agent/archive.jsonl`);
+  - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
+    `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
+    (👍 при `pass`, 😢 при ошибке).
+- **Занятость**: сообщение из того же чата — `steer` (👀 на сообщении), из другого — в
+  очередь: вместо текстового уведомления на сообщении ставится ⏳, когда очередь доходит —
+  ⏳ меняется на 👀 и дальше как обычно (снятие / 👍 / 😢).
+- **Системные события** (не через модель): `permission.asked` → карточки с кнопками во
+  все одобренные чаты (первый ответ побеждает); `form.created` (вопросы) → карточка +
+  ответ текстом (одно поле — весь текст, несколько — строки `ключ: значение`);
+  `session.execution.failed` → сообщение об ошибке в origin.
+- **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
+  409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
+  idle-эвикшена location).
+
+## Установка
+
+1. Клонируй репозиторий в удобное место (например `~/opencode-tg-agent`) и поставь
+   dev-зависимости (нужны только для тестов/typecheck): `npm install`.
+2. Создай токен бота у [@BotFather](https://t.me/BotFather) и положи его в файл с
+   правами `600` (например `~/.config/opencode/tg-agent-token`) или задай
+   `TG_AGENT_BOT_TOKEN` в окружении OpenCode.
+3. Заведи **отдельную пилот-локацию** (например `~/Assistant`), чтобы плагин не
+   грузился во все проекты сразу: положи туда `.opencode/opencode.jsonc` и агента
+   `.opencode/agents/copilot.md` (примеры — в [`examples/`](examples/)).
+
+```jsonc
+// ~/Assistant/.opencode/opencode.jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "copilot",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-tg-agent",
+      "options": {
+        "tokenFile": "~/.config/opencode/tg-agent-token",
+        "agent": "copilot",
+        "sessionTitle": "Telegram Agent"
+      }
+    }
+  ]
+}
+```
+
+4. Запусти OpenCode в пилот-локации (`~/Assistant`) — плагин поднимется, создаст/
+   возьмёт сессию и начнёт поллить бота. Напиши боту в личку: придёт код; одобри
+   `/tg-approve <код>` в OpenCode (или нажми кнопку в карточке, если уже есть
+   одобренный чат). После одобрения пиши задачи — агент отвечает через инструменты
+   `telegram_send` / `telegram_send_file` / `telegram_pass`.
+
+Пилот из отдельного каталога работает с остальными проектами через абсолютные пути и
+`shell`; при желании локацию можно сделать корнем рабочих проектов.
+
+### Опции плагина (`options`)
+
+| Опция | По умолчанию | Смысл |
+|---|---|---|
+| `tokenFile` | — | файл с токеном (первая непустая строка) |
+| `token` | — | токен строкой (лучше env `TG_AGENT_BOT_TOKEN`) |
+| `apiBase` | `https://api.telegram.org` | локальный Bot API / прокси |
+| `chatIDs` | `[]` | bootstrap-чаты, считаются одобренными сразу |
+| `agent` | — | ID агента, назначается сессии через `switchAgent` |
+| `sessionTitle` | `Telegram Agent` | заголовок сессии |
+| `archiveFile` | `~/.local/state/opencode/tg-agent/archive.jsonl` | архив переписки |
+| `keepAliveMs` | 45 мин | период keep-alive пинга |
+| `startupGraceMs` | 5000 | окно «свежести» сообщения (бэклог старше — только архив) |
+| `editIntervalMs` | 1200 | троттлинг правок стрима |
+| `pollTimeoutSec` | 50 | long-poll timeout |
+| `groupPolicy` | `all` | `all` — любое сообщение в группе будит агента (он сам решает по `addressed`); `addressed` — только mention/reply/команда |
+| `mediaGroupDelayMs` | 1200 | окно склейки альбома (media group) в один триггер |
+| `passReactionTtlMs` | 5000 | через сколько мс снимать 👍 после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
+
+## Команды бота
+
+`/help`, `/start`, `/chats`, `/pending`, `/new` (пересоздать сессию для всех чатов).
+Остальное (включая неизвестные слэш-команды) уходит агенту как текст.
+
+## Разработка
+
+```sh
+npm test          # 16 тестов: pure + controller на фейковом Telegram/ctx
+npm run typecheck
+```
+
+Устройство: `src/pure.ts` (чистые функции: парсинг, prompt, ответы форм),
+`src/archive.ts` (JSONL-архив), `src/telegram.ts` (Bot API через fetch),
+`src/controller.ts` (маршрутизация, ходы, события, карточки),
+`src/index.ts` (`Plugin.define` + tools + команда `tg-approve`).
+
+## Ограничения MVP
+
+- Входящие поддержаны для фото и документов; voice/video/sticker — нет. Исходящие —
+  текст/Markdown, фото и документы.
+- `form`-карточки и pending permissions живут в памяти: после рестарта
+  permission-карточка остаётся неотвеченной (её можно ответить из TUI), форма — нет.
+- Архив читается/ищется сканированием JSONL (без индекса), ретеншена нет.
+- Markdown-конвертер упрощённый (код, bold, italic, ссылки, заголовки); при ошибке
+  Telegram-парсера сообщение уходит plain-текстом.

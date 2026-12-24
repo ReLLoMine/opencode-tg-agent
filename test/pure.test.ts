@@ -1,0 +1,260 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  approvePending,
+  buildPromptText,
+  describeFormFields,
+  markdownToHtml,
+  parseFormAnswer,
+  parseTgMessage,
+  splitText,
+} from "../src/pure.ts";
+import { MessageArchive } from "../src/archive.ts";
+import { loadConfig } from "../src/config.ts";
+
+test("splitText respects limit and prefers boundaries", () => {
+  assert.deepEqual(splitText("hello"), ["hello"]);
+  assert.deepEqual(splitText("   "), []);
+  const long = Array.from({ length: 500 }, (_, i) => `line ${i}`).join("\n");
+  const chunks = splitText(long, 500);
+  assert.ok(chunks.length > 1);
+  for (const c of chunks) assert.ok(c.length <= 500, `chunk too big: ${c.length}`);
+  assert.equal(chunks.join("\n").replace(/\s+/g, " "), long.replace(/\s+/g, " "));
+});
+
+test("parseTgMessage normalizes text, media, edited", () => {
+  const m = parseTgMessage({
+    chat: { id: -100, type: "supergroup", title: "Work" },
+    from: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+    message_id: 42,
+    date: 1700000000,
+    text: "hi",
+    message_thread_id: 5,
+    reply_to_message: { message_id: 40 },
+  })!;
+  assert.equal(m.chatId, -100);
+  assert.equal(m.fromName, "Vasya (@vasya)");
+  assert.equal(m.threadId, 5);
+  assert.equal(m.replyTo, 40);
+  assert.equal(m.dateMs, 1700000000000);
+  const photo = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 3, date: 1, caption: "pic", photo: [{}] })!;
+  assert.equal(photo.media, "photo");
+  assert.equal(photo.text, "pic");
+  assert.equal(parseTgMessage({}), null);
+});
+
+test("parseTgMessage extracts reply snapshot: author, text/caption, media type, clipping", () => {
+  const long = "строка один\nстрока два \"в кавычках\" " + "x".repeat(400);
+  const m = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2, first_name: "Я" },
+    message_id: 10,
+    date: 1,
+    text: "ответ",
+    reply_to_message: {
+      message_id: 66,
+      from: { id: 7, first_name: "Vasya", username: "vasya" },
+      text: long,
+    },
+  })!;
+  assert.equal(m.replyTo, 66);
+  assert.equal(m.replyToAuthor, "Vasya (@vasya)");
+  assert.match(m.replyToText!, /^строка один строка два 'в кавычках' x+…$/);
+  assert.ok(m.replyToText!.length <= 250);
+  assert.ok(!m.replyToText!.includes("\n"));
+
+  const photoReply = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2 },
+    message_id: 11,
+    date: 1,
+    text: "что это?",
+    reply_to_message: { message_id: 67, from: { id: 7, first_name: "Vasya" }, photo: [{}] },
+  })!;
+  assert.equal(photoReply.replyToText, "[photo]");
+
+  const captionReply = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2 },
+    message_id: 12,
+    date: 1,
+    text: "ага",
+    reply_to_message: { message_id: 68, from: { id: 7 }, photo: [{}], caption: "подпись\nв две строки" },
+  })!;
+  assert.equal(captionReply.replyToText, "подпись в две строки");
+
+  const noAuthor = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2 },
+    message_id: 13,
+    date: 1,
+    text: "ок",
+    reply_to_message: { message_id: 69, document: { file_id: "d" } },
+  })!;
+  assert.equal(noAuthor.replyToText, "[document]");
+  assert.equal(noAuthor.replyToAuthor, undefined);
+});
+
+test("buildPromptText carries reply_to quote line when replying", () => {
+  const text = buildPromptText(
+    {
+      chatId: 1,
+      alias: "me",
+      userId: 2,
+      userName: "Я",
+      messageId: 10,
+      reply: { messageId: 66, author: "Vasya (@vasya)", text: "что там по\nдеплою?" },
+    },
+    "уже смотрю",
+  );
+  assert.match(text, /reply_to: msg_id=66 от Vasya \(@vasya\): "что там по деплою\?"/);
+  assert.ok(text.indexOf("reply_to:") < text.indexOf("уже смотрю"));
+});
+
+test("buildPromptText carries origin metadata", () => {
+  const text = buildPromptText(
+    { chatId: -100, alias: "work", title: "Work", userId: 7, userName: "Vasya", messageId: 42, threadId: 5 },
+    "status?",
+  );
+  assert.match(text, /chat="work"/);
+  assert.match(text, /chat_id=-100/);
+  assert.match(text, /sender="Vasya \(id=7\)"/);
+  assert.match(text, /msg_id=42/);
+  assert.match(text, /thread_id=5/);
+  assert.ok(text.includes("[/telegram]"));
+  assert.match(text, /reply via telegram_send/);
+  assert.ok(text.includes("status?"));
+});
+
+test("approvePending moves pending to access and is idempotent", () => {
+  const pending = {
+    "10": { chatId: 10, kind: "private", title: "Me", code: "1234", requestedAt: 1, cards: [] },
+  };
+  const r1 = approvePending({}, pending, 10, 99, 100);
+  assert.equal(r1.entry?.alias, "me");
+  assert.equal(r1.entry?.approvedBy, 99);
+  assert.equal(Object.keys(r1.pending).length, 0);
+  const r2 = approvePending(r1.access, r1.pending, 10, 99, 200);
+  assert.equal(r2.entry, undefined);
+  assert.equal(r1.access["10"].approvedAt, 100);
+});
+
+test("parseFormAnswer handles single field, options and multiple fields", () => {
+  const one = parseFormAnswer([{ key: "answer", type: "string", required: true }], "42");
+  assert.deepEqual(one, { ok: true, answer: { answer: "42" } });
+
+  const choice = parseFormAnswer(
+    [{ key: "env", title: "Env", type: "string", required: true, options: [{ value: "prod", label: "Production" }, { value: "dev", label: "Dev" }] }],
+    "2",
+  );
+  assert.deepEqual(choice, { ok: true, answer: { env: "dev" } });
+
+  const multi = parseFormAnswer(
+    [
+      { key: "name", type: "string", required: true },
+      { key: "count", type: "integer", required: true },
+      { key: "confirm", type: "boolean", required: true },
+    ],
+    "name: test\ncount: 3\nconfirm: да",
+  );
+  assert.deepEqual(multi, { ok: true, answer: { name: "test", count: 3, confirm: true } });
+
+  const missing = parseFormAnswer(
+    [
+      { key: "a", required: true },
+      { key: "b", required: true },
+    ],
+    "a: 1",
+  );
+  assert.deepEqual(missing, { ok: false, missing: ["b"] });
+});
+
+test("describeFormFields skips hidden and external", () => {
+  const s = describeFormFields([
+    { key: "k", title: "Question", type: "string", required: true, options: [{ value: "y", label: "Yes" }] },
+    { key: "secret", hidden: true },
+    { key: "oauth", type: "external" },
+  ]);
+  assert.match(s, /1\. k \* — Question/);
+  assert.match(s, /Yes=y/);
+  assert.ok(!s.includes("secret"));
+  assert.ok(!s.includes("oauth"));
+});
+
+test("markdownToHtml renders bold/italic/code/links and escapes html", () => {
+  const html = markdownToHtml("**жирный** и `code <x>` и [link](https://example.com/a?b=1) <b>");
+  assert.match(html, /<b>жирный<\/b>/);
+  assert.match(html, /<code>code &lt;x&gt;<\/code>/);
+  assert.match(html, /<a href="https:\/\/example\.com\/a\?b=1">link<\/a>/);
+  assert.match(html, /&lt;b&gt;/);
+  const code = markdownToHtml("```js\nconst a = 1 < 2;\n```");
+  assert.match(code, /<pre><code>const a = 1 &lt; 2;<\/code><\/pre>/);
+});
+
+test("parseTgMessage extracts media file info", () => {
+  const p = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2 },
+    message_id: 3,
+    date: 1,
+    caption: "фото",
+    photo: [{ file_id: "small", file_size: 10 }, { file_id: "big", file_size: 1000 }],
+  })!;
+  assert.equal(p.media, "photo");
+  assert.equal(p.mediaFileId, "big");
+  assert.equal(p.mediaSize, 1000);
+  const d = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2 },
+    message_id: 4,
+    date: 1,
+    document: { file_id: "doc1", file_name: "report.pdf", mime_type: "application/pdf", file_size: 42 },
+  })!;
+  assert.equal(d.media, "document");
+  assert.equal(d.mediaName, "report.pdf");
+  assert.equal(d.mediaMime, "application/pdf");
+});
+
+test("MessageArchive append/read/search", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tg-agent-test-"));
+  try {
+    const file = join(dir, "archive.jsonl");
+    const a = new MessageArchive(file);
+    a.append({ chatId: 1, messageId: 1, ts: 10, direction: "in", userName: "Vasya", text: "hello world" });
+    a.append({ chatId: 1, messageId: 2, ts: 20, direction: "out", text: "hi there" });
+    a.append({ chatId: 2, messageId: 3, ts: 30, direction: "in", text: "other chat hello" });
+    a.append({ chatId: 1, messageId: 1, ts: 10, direction: "in", text: "duplicate ignored" });
+
+    assert.deepEqual(a.read({ chatId: 1 }).map((m) => m.messageId), [1, 2]);
+    assert.deepEqual(a.read({ chatId: 1, beforeMessageId: 2 }).map((m) => m.messageId), [1]);
+    assert.deepEqual(a.read({ chatId: 1, limit: 1 }).map((m) => m.messageId), [2]);
+    assert.deepEqual(a.search({ query: "hello" }).map((m) => m.messageId), [1, 3]);
+    assert.deepEqual(a.search({ query: "hello", chatId: 1 }).map((m) => m.messageId), [1]);
+    assert.deepEqual(a.search({ query: "hello world" }).map((m) => m.messageId), [1]);
+
+    const again = new MessageArchive(file);
+    assert.equal(again.read({ chatId: 1 }).length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig reads token file and env overrides", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tg-agent-cfg-"));
+  try {
+    const tokenFile = join(dir, "token.txt");
+    writeFileSync(tokenFile, "123:abcDEF\n", "utf8");
+    const cfg = loadConfig({ tokenFile, chatIDs: "1, 2" }, dir);
+    assert.equal(cfg.token, "123:abcDEF");
+    assert.deepEqual(cfg.chatIDs, [1, 2]);
+    assert.equal(cfg.apiBase, "https://api.telegram.org");
+    const cfg2 = loadConfig({ env: { TG_AGENT_BOT_TOKEN: "999:zzz" } }, dir);
+    assert.equal(cfg2.token, "999:zzz");
+    assert.throws(() => loadConfig({ env: {} }, dir));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

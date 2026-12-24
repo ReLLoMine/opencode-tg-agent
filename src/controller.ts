@@ -1,0 +1,1231 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { expandHome, type AgentConfig } from "./config.ts";
+import { MessageArchive } from "./archive.ts";
+import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
+import {
+  approvePending,
+  buildPromptText,
+  chatKind,
+  describeFormFields,
+  formatHistoryLine,
+  markdownToHtml,
+  parseFormAnswer,
+  parseTgMessage,
+  splitText,
+  type InboundMessage,
+} from "./pure.ts";
+import type {
+  Access,
+  ArchivedMsg,
+  CardRef,
+  FileRef,
+  FormField,
+  Origin,
+  PendingAccess,
+  PendingForm,
+  PermissionCard,
+  QueueItem,
+  Turn,
+} from "./types.ts";
+
+const K_ACCESS = "tg.access";
+const K_PENDING = "tg.pending";
+const K_OFFSET = "tg.offset";
+const K_SESSION = "tg.session";
+const K_LEASE = "tg.lease";
+const LEASE_TTL_MS = 90_000;
+
+const HELP = [
+  "Агент в Telegram. Просто напиши сообщение в этот чат — оно уйдёт агенту.",
+  "Команды:",
+  "/new — пересоздать сессию агента для всех чатов",
+  "/chats — список одобренных чатов",
+  "/pending — заявки на доступ (и их коды)",
+  "/help — эта справка",
+].join("\n");
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(t);
+      resolve();
+    }, { once: true });
+  });
+}
+
+function shortToken(n = 6): string {
+  return randomBytes(8).toString("base64url").replace(/[^A-Za-z0-9]/g, "").slice(0, n).padEnd(n, "x");
+}
+
+function describeError(e: unknown): string {
+  if (e instanceof TelegramError) return e.message;
+  if (e instanceof Error) return e.message;
+  try {
+    return JSON.stringify(e).slice(0, 500);
+  } catch {
+    return String(e);
+  }
+}
+
+export class TgAgent {
+  readonly ownerId = randomUUID();
+  private readonly aborter = new AbortController();
+  private access: Record<string, Access> = {};
+  private pending: Record<string, PendingAccess> = {};
+  private offset = 0;
+  private sessionID?: string;
+  private botId?: number;
+  private botUsername?: string;
+  private leaseHeld = false;
+  private startedAt = Date.now();
+  private turns = new Map<string, Turn>();
+  private queues = new Map<string, QueueItem[]>();
+  private permissionCards = new Map<string, PermissionCard>();
+  private permByRequest = new Map<string, string>();
+  private forms = new Map<string, PendingForm>();
+  private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
+  private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
+  private currentReaction = new Map<string, string>();
+  private reactionToken = 0;
+  private timers: Array<ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>> = [];
+  private stopped = false;
+
+  constructor(
+    private readonly ctx: any,
+    private readonly cfg: AgentConfig,
+    private readonly api: TelegramApi,
+    private readonly archive: MessageArchive,
+  ) {}
+
+  log(...args: unknown[]): void {
+    console.log("[tg-agent]", ...args);
+  }
+
+  warn(...args: unknown[]): void {
+    console.warn("[tg-agent]", ...args);
+  }
+
+  private get ctxSession() {
+    return this.ctx.session;
+  }
+
+  async start(): Promise<void> {
+    const kv = this.ctx.storage;
+    this.access = ((await kv.get(K_ACCESS).catch(() => undefined)) as Record<string, Access>) ?? {};
+    this.pending = ((await kv.get(K_PENDING).catch(() => undefined)) as Record<string, PendingAccess>) ?? {};
+    this.offset = Number(await kv.get(K_OFFSET).catch(() => 0)) || 0;
+    const stored = await kv.get(K_SESSION).catch(() => undefined);
+    if (typeof stored === "string" && stored) this.sessionID = stored;
+
+    let changed = false;
+    for (const id of this.cfg.chatIDs) {
+      const key = String(id);
+      if (!this.access[key]) {
+        this.access[key] = {
+          chatId: id,
+          kind: "private",
+          title: "bootstrap",
+          alias: `chat${id}`,
+          approvedAt: Date.now(),
+          lastUsed: Date.now(),
+        };
+        changed = true;
+      }
+    }
+    if (changed) await this.saveAccess();
+
+    void this.eventLoop();
+    void this.pollLoop();
+    this.scheduleKeepAlive();
+    this.api
+      .getMe(this.aborter.signal)
+      .then((me) => {
+        this.botId = me.id;
+        this.botUsername = me.username;
+        this.log(`started as @${me.username ?? me.id}, chats=${Object.keys(this.access).length}`);
+      })
+      .catch((e) => this.warn(`getMe failed: ${describeError(e)}`));
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.aborter.abort();
+    for (const t of this.timers) {
+      clearTimeout(t as any);
+      clearInterval(t as any);
+    }
+    this.timers = [];
+    for (const g of this.mediaGroups.values()) clearTimeout(g.timer);
+    this.mediaGroups.clear();
+    for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
+    this.reactionTimers.clear();
+    // Release the poller lease immediately so a reloaded instance takes over without waiting for TTL.
+    if (this.leaseHeld) {
+      this.leaseHeld = false;
+      const cur = (await this.ctx.storage.get(K_LEASE).catch(() => undefined)) as { owner?: string } | undefined;
+      if (cur?.owner === this.ownerId) {
+        await this.ctx.storage.set(K_LEASE, { owner: this.ownerId, at: 0 }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Re-read shared KV state (several location instances may share one plugin storage). */
+  private async refreshState(): Promise<void> {
+    try {
+      const [a, p] = await Promise.all([
+        this.ctx.storage.get(K_ACCESS),
+        this.ctx.storage.get(K_PENDING),
+      ]);
+      this.access = ((a as Record<string, Access>) ?? this.access) || {};
+      this.pending = ((p as Record<string, PendingAccess>) ?? this.pending) || {};
+    } catch {
+      // keep in-memory state
+    }
+  }
+
+  private async saveAccess(): Promise<void> {
+    await this.ctx.storage.set(K_ACCESS, this.access).catch((e: unknown) => this.warn("save access", e));
+  }
+
+  private async savePending(): Promise<void> {
+    await this.ctx.storage.set(K_PENDING, this.pending).catch((e: unknown) => this.warn("save pending", e));
+  }
+
+  private async saveOffset(): Promise<void> {
+    await this.ctx.storage.set(K_OFFSET, this.offset).catch((e: unknown) => this.warn("save offset", e));
+  }
+
+  private async saveSession(id: string): Promise<void> {
+    this.sessionID = id;
+    await this.ctx.storage.set(K_SESSION, id).catch((e: unknown) => this.warn("save session", e));
+  }
+
+  // ------------------------------------------------------------------ lease
+
+  private async renewLease(): Promise<boolean> {
+    const kv = this.ctx.storage;
+    const now = Date.now();
+    const cur = (await kv.get(K_LEASE).catch(() => undefined)) as { owner?: string; at?: number } | undefined;
+    if (!cur || cur.owner === this.ownerId || now - (cur.at ?? 0) > LEASE_TTL_MS) {
+      await kv.set(K_LEASE, { owner: this.ownerId, at: now }).catch(() => undefined);
+      this.leaseHeld = true;
+      return true;
+    }
+    this.leaseHeld = false;
+    return false;
+  }
+
+  // ------------------------------------------------------------------- poll
+
+  private async pollLoop(): Promise<void> {
+    let backoff = 1000;
+    while (!this.aborter.signal.aborted && !this.stopped) {
+      if (!(await this.renewLease())) {
+        await sleep(10_000, this.aborter.signal);
+        continue;
+      }
+      try {
+        const updates = await this.api.getUpdates(this.offset, this.cfg.pollTimeoutSec, this.aborter.signal);
+        backoff = 1000;
+        if (Array.isArray(updates) && updates.length > 0) {
+          for (const u of updates) {
+            if (typeof u?.update_id === "number") this.offset = u.update_id + 1;
+            try {
+              await this.handleUpdate(u);
+            } catch (e) {
+              this.warn("update failed:", describeError(e));
+            }
+          }
+          await this.saveOffset();
+        }
+      } catch (e) {
+        if (this.aborter.signal.aborted) return;
+        if (e instanceof TelegramError && e.code === 409) {
+          this.warn("getUpdates 409: another poller uses this token; retrying in 10s");
+          await sleep(10_000, this.aborter.signal);
+        } else if (e instanceof TelegramError && e.code === 429) {
+          const wait = (e.retryAfter ?? 5) * 1000;
+          this.warn(`getUpdates 429: retry after ${wait}ms`);
+          await sleep(wait, this.aborter.signal);
+        } else {
+          this.warn("getUpdates error:", describeError(e));
+          await sleep(backoff, this.aborter.signal);
+          backoff = Math.min(backoff * 2, 30_000);
+        }
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- events
+
+  private async eventLoop(): Promise<void> {
+    while (!this.aborter.signal.aborted && !this.stopped) {
+      try {
+        for await (const ev of this.ctx.event.subscribe({ signal: this.aborter.signal })) {
+          if (this.aborter.signal.aborted) break;
+          // Only the poller/lease holder projects events into Telegram (avoids duplicate
+          // cards when the plugin is loaded in several locations of the same server).
+          if (!this.leaseHeld) continue;
+          try {
+            await this.handleEvent(ev);
+          } catch (e) {
+            this.warn("event failed:", describeError(e));
+          }
+        }
+      } catch (e) {
+        if (this.aborter.signal.aborted) return;
+        this.warn("event stream error:", describeError(e));
+      }
+      if (!this.aborter.signal.aborted) await sleep(1500, this.aborter.signal);
+    }
+  }
+
+  private async handleEvent(ev: any): Promise<void> {
+    const type = ev?.type;
+    const d = ev?.data ?? ev ?? {};
+    switch (type) {
+      case "session.execution.started": {
+        const turn = this.turns.get(String(d.sessionID ?? ""));
+        if (turn) void this.api.sendChatAction(turn.origin.chatId, "typing");
+        return;
+      }
+      case "session.execution.succeeded": {
+        const sid = String(d.sessionID ?? "");
+        if (this.turns.has(sid)) await this.finishTurn(sid, "ok");
+        return;
+      }
+      case "session.execution.interrupted": {
+        const sid = String(d.sessionID ?? "");
+        if (this.turns.has(sid)) await this.finishTurn(sid, "interrupted");
+        return;
+      }
+      case "session.execution.failed": {
+        const sid = String(d.sessionID ?? "");
+        if (this.turns.has(sid)) await this.finishTurn(sid, "error", describeError(d.error ?? d.message));
+        return;
+      }
+      case "permission.asked":
+        await this.handlePermissionAsked(d);
+        return;
+      case "permission.replied":
+        await this.handlePermissionReplied(d);
+        return;
+      case "form.created":
+        await this.handleFormCreated(d);
+        return;
+      case "form.replied":
+      case "form.cancelled":
+        await this.handleFormClosed(d, type);
+        return;
+      default:
+        return;
+    }
+  }
+
+  // --------------------------------------------------------------- inbound
+
+  private async handleUpdate(u: any): Promise<void> {
+    await this.refreshState();
+    if (u.message) return this.handleMessage(u.message);
+    if (u.edited_message) return;
+    if (u.callback_query) return this.handleCallback(u.callback_query);
+    if (u.my_chat_member) {
+      const m = u.my_chat_member;
+      const st = m.new_chat_member?.status;
+      if ((st === "member" || st === "administrator") && !this.isApproved(m.chat?.id)) {
+        await this.requestAccess(m.chat);
+      }
+    }
+  }
+
+  private isApproved(chatId: number | undefined): boolean {
+    return chatId !== undefined && !!this.access[String(chatId)];
+  }
+
+  private approvedChats(): Access[] {
+    return Object.values(this.access).sort((a, b) => b.lastUsed - a.lastUsed);
+  }
+
+  private async handleMessage(raw: any): Promise<void> {
+    const m = parseTgMessage(raw);
+    if (!m || m.fromIsBot) return;
+    if (!this.isApproved(m.chatId)) {
+      await this.requestAccess({
+        id: m.chatId,
+        type: m.chatType,
+        title: m.chatTitle ?? (m.chatType === "private" ? m.fromName : undefined),
+        username: m.fromName,
+      }, m.fromId);
+      return;
+    }
+
+    const entry = this.access[String(m.chatId)];
+    entry.lastUsed = Date.now();
+    if (m.text || m.media) {
+      this.archive.append({
+        chatId: m.chatId,
+        messageId: m.messageId,
+        ts: m.dateMs || Date.now(),
+        direction: "in",
+        userId: m.fromId,
+        userName: m.fromName,
+        text: m.text || undefined,
+        media: m.media,
+        replyTo: m.replyTo,
+        threadId: m.threadId,
+      });
+    }
+
+    const fresh = m.dateMs >= this.startedAt - this.cfg.startupGraceMs;
+    if (!fresh) return; // backlog: archived, not triggered
+
+    // Album / media group: Telegram delivers each attachment as a separate message with the
+    // same media_group_id. Buffer them briefly and trigger the agent ONCE with all files.
+    if (m.mediaGroupId) {
+      const key = `${m.chatId}:${m.mediaGroupId}`;
+      const existing = this.mediaGroups.get(key);
+      if (existing) clearTimeout(existing.timer);
+      const msgs = existing ? existing.msgs : [];
+      msgs.push(m);
+      const timer = setTimeout(() => void this.flushMediaGroup(key), this.cfg.mediaGroupDelayMs);
+      this.mediaGroups.set(key, { msgs, timer });
+      return;
+    }
+
+    const text = m.text.trim();
+    const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+
+    if (command === "/start" || command === "/help") {
+      await this.sendText(m.chatId, HELP);
+      return;
+    }
+    if (command === "/chats") {
+      const lines = this.approvedChats().map(
+        (c) => `${c.alias} — chat_id ${c.chatId} (${c.kind}${c.title ? ", " + c.title : ""})`,
+      );
+      await this.sendText(m.chatId, lines.length ? lines.join("\n") : "Нет одобренных чатов.");
+      return;
+    }
+    if (command === "/pending") {
+      const list = Object.values(this.pending);
+      const lines = list.length
+        ? list.map((p) => `код ${p.code} — ${p.title ?? p.chatId} (chat_id ${p.chatId})`)
+        : [];
+      await this.sendText(
+        m.chatId,
+        lines.length
+          ? `Заявки:\n${lines.join("\n")}\n\nОдобрить: /tg-approve <код> в OpenCode (или кнопкой в карточке).`
+          : "Заявок нет.",
+      );
+      return;
+    }
+    if (command === "/new") {
+      await this.newSession(m.fromName);
+      return;
+    }
+
+    if (this.forms.size > 0 && text) {
+      const consumed = await this.consumeFormAnswer(m.chatId, text);
+      if (consumed) return;
+    }
+
+    let files: FileRef[] | undefined;
+    if (m.media && m.mediaFileId && (m.media === "photo" || m.media === "document")) {
+      const dl = await this.downloadInboundMedia(m);
+      if (dl) files = [dl.file];
+      else await this.sendText(m.chatId, "⚠️ Не удалось скачать вложение.");
+    }
+    if (!text && !(files && files.length > 0)) {
+      if (m.media) await this.sendText(m.chatId, "Поддерживаются текст, фото и документы.");
+      return;
+    }
+    const agentText = text || `(вложение: ${m.media}${m.mediaName ? " " + m.mediaName : ""})`;
+
+    const { addressed, reason: addressedReason } = this.computeAddressing(m, text);
+    if (this.isGroup(m) && this.cfg.groupPolicy === "addressed" && !addressed) return;
+
+    const origin: Origin = {
+      chatId: m.chatId,
+      alias: entry.alias,
+      title: entry.title,
+      userId: m.fromId,
+      userName: m.fromName,
+      messageId: m.messageId,
+      threadId: m.threadId,
+      addressed,
+      addressedReason,
+      botUsername: this.botUsername,
+      ...(m.replyTo !== undefined
+        ? { reply: { messageId: m.replyTo, author: m.replyToAuthor, text: m.replyToText ?? "" } }
+        : {}),
+    };
+    await this.trigger(origin, agentText, files);
+    await this.saveAccess();
+  }
+
+  /**
+   * Single place for message reactions: cancels any pending 👍 auto-clear for the message
+   * (a newer reaction must not be removed by an old timer) and optionally schedules one.
+   */
+  private async applyReaction(chatId: number, messageId: number, emoji: string, clearAfterMs?: number): Promise<void> {
+    const key = `${chatId}:${messageId}`;
+    const prev = this.reactionTimers.get(key);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this.reactionTimers.delete(key);
+    }
+    this.currentReaction.set(key, emoji);
+    await this.api.setReaction(chatId, messageId, emoji);
+    if (emoji && clearAfterMs && clearAfterMs > 0) {
+      const token = ++this.reactionToken;
+      const timer = setTimeout(() => void this.clearPassReaction(chatId, messageId, token), clearAfterMs);
+      timer.unref?.();
+      this.reactionTimers.set(key, { timer, token });
+    }
+  }
+
+  private async clearPassReaction(chatId: number, messageId: number, token: number): Promise<void> {
+    const key = `${chatId}:${messageId}`;
+    const rec = this.reactionTimers.get(key);
+    if (!rec || rec.token !== token) return;
+    this.reactionTimers.delete(key);
+    if (this.currentReaction.get(key) !== "👍") return;
+    this.currentReaction.set(key, "");
+    await this.api.setReaction(chatId, messageId, "");
+  }
+
+  private isGroup(m: InboundMessage): boolean {
+    return m.chatType === "group" || m.chatType === "supergroup";
+  }
+
+  private computeAddressing(m: InboundMessage, text: string): { addressed: boolean; reason: string } {
+    if (!this.isGroup(m)) return { addressed: true, reason: "private_chat" };
+    const uname = this.botUsername?.toLowerCase();
+    if ((this.botId !== undefined && m.replyToFromId === this.botId) || (this.botId === undefined && m.replyToIsBot)) {
+      return { addressed: true, reason: "reply_to_bot" };
+    }
+    if (uname && m.mentions.some((x) => x.toLowerCase() === `@${uname}`)) {
+      return { addressed: true, reason: "mention" };
+    }
+    if (this.botId !== undefined && m.mentionUserIds.includes(this.botId)) {
+      return { addressed: true, reason: "mention" };
+    }
+    if (text.startsWith("/")) return { addressed: true, reason: "command" };
+    return { addressed: false, reason: "not_addressed" };
+  }
+
+  /** Flush one album/media group as a single trigger with all its attachments. */
+  private async flushMediaGroup(key: string): Promise<void> {
+    const g = this.mediaGroups.get(key);
+    if (!g) return;
+    this.mediaGroups.delete(key);
+    const msgs = g.msgs;
+    const first = msgs[0];
+    if (!first) return;
+    const entry = this.access[String(first.chatId)];
+    if (!entry) return;
+
+    const files: FileRef[] = [];
+    for (const mm of msgs) {
+      if (mm.media && mm.mediaFileId && (mm.media === "photo" || mm.media === "document")) {
+        const dl = await this.downloadInboundMedia(mm);
+        if (dl) files.push(dl.file);
+      }
+    }
+    const captions = msgs.map((x) => x.text.trim()).filter(Boolean);
+    const text = captions.join("\n");
+    const kinds = [...new Set(msgs.map((x) => x.media).filter(Boolean))].join("/");
+    const agentText = text || `(вложения: ${msgs.length} ${kinds || "файлов"})`;
+    const { addressed, reason } = this.computeAddressing(first, text);
+    if (this.isGroup(first) && this.cfg.groupPolicy === "addressed" && !addressed) return;
+    if (files.length === 0 && !text) {
+      await this.sendText(first.chatId, "Поддерживаются текст, фото и документы.");
+      return;
+    }
+    const origin: Origin = {
+      chatId: first.chatId,
+      alias: entry.alias,
+      title: entry.title,
+      userId: first.fromId,
+      userName: first.fromName,
+      messageId: first.messageId,
+      threadId: first.threadId,
+      addressed,
+      addressedReason: reason,
+      botUsername: this.botUsername,
+      ...(first.replyTo !== undefined
+        ? { reply: { messageId: first.replyTo, author: first.replyToAuthor, text: first.replyToText ?? "" } }
+        : {}),
+    };
+    await this.trigger(origin, agentText, files.length > 0 ? files : undefined);
+    await this.saveAccess();
+  }
+
+  private async downloadInboundMedia(m: InboundMessage): Promise<{ file: FileRef; path: string } | undefined> {
+    if (!m.mediaFileId) return undefined;
+    try {
+      const info = await this.api.getFile(m.mediaFileId);
+      if (!info?.file_path) return undefined;
+      const bytes = await this.api.downloadFile(info.file_path, this.aborter.signal);
+      if (bytes.length > 20 * 1024 * 1024) return undefined;
+      const dir = join(dirname(this.cfg.archiveFile), "media");
+      mkdirSync(dir, { recursive: true });
+      const rawName = m.mediaName || `file_${m.messageId}`;
+      const safeName = `${m.chatId}_${m.messageId}_${rawName}`.replace(/[^\w.\-@]+/g, "_");
+      const path = join(dir, safeName);
+      writeFileSync(path, bytes);
+      this.archive.append({
+        chatId: m.chatId,
+        messageId: m.messageId,
+        ts: m.dateMs || Date.now(),
+        direction: "in",
+        media: m.media,
+        mediaPath: path,
+      });
+      return { file: { uri: `file://${path}`, name: rawName }, path };
+    } catch (e) {
+      this.warn("media download failed:", describeError(e));
+      return undefined;
+    }
+  }
+
+  private async requestAccess(chat: any, fromId?: number): Promise<void> {
+    const chatId = Number(chat?.id);
+    if (!Number.isFinite(chatId)) return;
+    const key = String(chatId);
+    if (this.access[key]) return;
+    // Idempotent: the same chat can produce several updates (my_chat_member, a first message,
+    // a second message while pending) — request and cards are sent only once.
+    if (this.pending[key]) return;
+    const req: PendingAccess = {
+      chatId,
+      kind: chatKind(String(chat.type ?? "private")),
+      title: chat.title ?? undefined,
+      username: chat.username ?? undefined,
+      code: String(Math.floor(1000 + Math.random() * 9000)),
+      requestedAt: Date.now(),
+      cards: [],
+    };
+    this.pending[key] = req;
+    await this.savePending();
+    const approved = this.approvedChats();
+    const note =
+      approved.length === 0
+        ? `Заявка на доступ отправлена.\nКод: ${req.code}\nОдобрите командой /tg-approve ${req.code} в OpenCode (в каталоге агента).`
+        : `Заявка на доступ отправлена. Ожидайте одобрения.\nКод: ${req.code}`;
+    await this.api.sendMessage(chatId, note).catch(() => undefined);
+
+    const cardText = [
+      "🔔 Запрос доступа к агенту",
+      `Чат: ${req.title ?? "(без названия)"} (${req.kind}, id ${chatId})`,
+      req.username ? `От: ${req.username}` : "",
+      `Код: ${req.code}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const keyboard: InlineKeyboard = [[
+      { text: "✅ Одобрить", callback_data: `a:y:${chatId}` },
+      { text: "❌ Отклонить", callback_data: `a:n:${chatId}` },
+    ]];
+    const cards = req.cards ?? [];
+    for (const target of approved.slice(0, 8)) {
+      try {
+        const sent = await this.api.sendMessage(target.chatId, cardText, { keyboard });
+        if (!cards.some((c) => c.chatId === target.chatId && c.messageId === sent.message_id)) {
+          cards.push({ chatId: target.chatId, messageId: sent.message_id });
+        }
+      } catch {
+        // ignore a dead chat
+      }
+    }
+    req.cards = cards;
+    await this.savePending();
+    this.log(`access request: chat=${chatId} code=${req.code}`);
+  }
+
+  async approveByCode(rawCode: string): Promise<string> {
+    await this.refreshState();
+    const code = rawCode.trim().replace(/^\/?tg-approve\s*/i, "").trim();
+    if (!code) return "Использование: /tg-approve <код>";
+    const found = Object.values(this.pending).find((p) => p.code === code);
+    if (!found) return `Заявка с кодом ${code} не найдена.`;
+    const cards = found.cards ?? [];
+    const res = approvePending(this.access, this.pending, found.chatId);
+    this.access = res.access;
+    this.pending = res.pending;
+    await this.saveAccess();
+    await this.savePending();
+    for (const c of cards) {
+      await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(found)}\n✅ Одобрено`).catch(() => undefined);
+    }
+    await this.api.sendMessage(found.chatId, "✅ Доступ к агенту одобрен. Напишите задачу.").catch(() => undefined);
+    return `Чат ${found.title ?? found.chatId} (${found.chatId}) одобрен.`;
+  }
+
+  private accessCardText(p: PendingAccess): string {
+    return [
+      "🔔 Запрос доступа к агенту",
+      `Чат: ${p.title ?? "(без названия)"} (${p.kind}, id ${p.chatId})`,
+    ].join("\n");
+  }
+
+  private async handleCallback(cb: any): Promise<void> {
+    const chatId = Number(cb?.message?.chat?.id);
+    const data = String(cb?.data ?? "");
+    const answer = (text?: string) => this.api.answerCallbackQuery(cb.id, text).catch(() => undefined);
+    if (!Number.isFinite(chatId)) return void (await answer());
+    if (!this.isApproved(chatId)) return void (await answer("Этот чат не авторизован."));
+
+    if (data.startsWith("a:")) {
+      const [, action, idStr] = data.split(":");
+      const targetId = Number(idStr);
+      const req = this.pending[String(targetId)];
+      if (!req) return void (await answer("Заявка уже обработана."));
+      const cards = req.cards ?? [];
+      if (action === "y") {
+        const res = approvePending(this.access, this.pending, targetId, cb.from?.id);
+        this.access = res.access;
+        this.pending = res.pending;
+        await this.saveAccess();
+        await this.savePending();
+        for (const c of cards) {
+          await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(req)}\n✅ Одобрено`).catch(() => undefined);
+        }
+        await this.api.sendMessage(targetId, "✅ Доступ к агенту одобрен. Напишите задачу.").catch(() => undefined);
+        await answer("Одобрено");
+      } else {
+        delete this.pending[String(targetId)];
+        await this.savePending();
+        for (const c of cards) {
+          await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(req)}\n❌ Отклонено`).catch(() => undefined);
+        }
+        await this.api.sendMessage(targetId, "❌ Доступ отклонён.").catch(() => undefined);
+        await answer("Отклонено");
+      }
+      return;
+    }
+
+    if (data.startsWith("p:")) {
+      const [, token, choice] = data.split(":");
+      const card = this.permissionCards.get(token);
+      if (!card || card.settled) return void (await answer("Устарело."));
+      if (choice !== "once" && choice !== "always" && choice !== "reject") return void (await answer("Неизвестное действие."));
+      try {
+        await this.ctx.permission.reply({ sessionID: card.sessionID, requestID: card.requestID, decision: choice });
+        card.settled = true;
+        const label = choice === "reject" ? "❌ Отклонено" : choice === "always" ? "♾ Разрешено всегда" : "✅ Разрешено один раз";
+        await answer("Готово");
+        for (const c of card.cards) {
+          await this.api
+            .editMessageText(c.chatId, c.messageId, await this.permissionText(card, label))
+            .catch(() => undefined);
+        }
+      } catch (e) {
+        await answer(`Ошибка: ${describeError(e)}`);
+      }
+      return;
+    }
+    await answer();
+  }
+
+  private async newSession(by?: string): Promise<void> {
+    const old = this.sessionID;
+    if (old) {
+      try {
+        await this.ctx.session.interrupt({ sessionID: old });
+      } catch {
+        // ignore
+      }
+      this.turns.delete(old);
+      this.queues.delete(old);
+    }
+    try {
+      const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
+      await this.switchAgent(created.id);
+      await this.saveSession(created.id);
+      const note = `🆕 Сессия агента пересоздана${by ? ` (${by})` : ""}.`;
+      for (const c of this.approvedChats()) await this.sendText(c.chatId, note);
+    } catch (e) {
+      this.warn("new session failed:", describeError(e));
+    }
+  }
+
+  private async switchAgent(sessionID: string): Promise<void> {
+    if (!this.cfg.agent) return;
+    try {
+      await this.ctx.session.switchAgent({ sessionID, agent: this.cfg.agent });
+    } catch (e) {
+      this.warn(`switchAgent(${this.cfg.agent}) failed:`, describeError(e));
+    }
+  }
+
+  private async ensureSession(): Promise<string> {
+    if (this.sessionID) {
+      try {
+        await this.ctx.session.get({ sessionID: this.sessionID });
+        return this.sessionID;
+      } catch {
+        this.warn(`stored session ${this.sessionID} is gone; creating a new one`);
+        this.sessionID = undefined;
+      }
+    }
+    const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
+    await this.switchAgent(created.id);
+    await this.saveSession(created.id);
+    return created.id;
+  }
+
+  // -------------------------------------------------------------- triggers
+
+  private async trigger(origin: Origin, text: string, files?: FileRef[]): Promise<void> {
+    let sessionID: string;
+    try {
+      sessionID = await this.ensureSession();
+    } catch (e) {
+      await this.sendText(origin.chatId, `⚠️ Не удалось создать сессию: ${describeError(e)}`);
+      return;
+    }
+    const prompt = (id: string, item: QueueItem) => {
+      const payload: any = { sessionID: id, text: buildPromptText(item.origin, item.text), delivery: "steer" };
+      if (item.files && item.files.length > 0) payload.files = item.files;
+      return this.ctx.session.prompt(payload);
+    };
+    const active = this.turns.get(sessionID);
+    if (active) {
+      if (active.origin.chatId === origin.chatId) {
+        await this.applyReaction(origin.chatId, origin.messageId, "👀");
+        if (!active.reactionMessages.some((r) => r.chatId === origin.chatId && r.messageId === origin.messageId)) {
+          active.reactionMessages.push({ chatId: origin.chatId, messageId: origin.messageId });
+        }
+        try {
+          await prompt(sessionID, { origin, text, files });
+        } catch (e) {
+          await this.sendText(origin.chatId, `⚠️ Не удалось передать сообщение: ${describeError(e)}`);
+        }
+        return;
+      }
+      const queue = this.queues.get(sessionID) ?? [];
+      queue.push({ origin, text, files });
+      this.queues.set(sessionID, queue);
+      // queued: no text notice — just an hourglass reaction; it becomes 👀 when the turn starts
+      await this.applyReaction(origin.chatId, origin.messageId, "⏳");
+      return;
+    }
+    await this.startTurn(sessionID, { origin, text, files });
+  }
+
+  private async startTurn(sessionID: string, item: QueueItem): Promise<void> {
+    const turn: Turn = {
+      sessionID,
+      origin: item.origin,
+      explicit: false,
+      passed: false,
+      startedAt: Date.now(),
+      sent: [],
+      reactionMessages: [{ chatId: item.origin.chatId, messageId: item.origin.messageId }],
+    };
+    this.turns.set(sessionID, turn);
+    await this.applyReaction(item.origin.chatId, item.origin.messageId, "👀");
+    await this.api.sendChatAction(item.origin.chatId, "typing");
+    try {
+      const payload: any = {
+        sessionID,
+        text: buildPromptText(item.origin, item.text),
+        delivery: "steer",
+      };
+      if (item.files && item.files.length > 0) payload.files = item.files;
+      await this.ctx.session.prompt(payload);
+    } catch (e) {
+      this.turns.delete(sessionID);
+      await this.sendText(item.origin.chatId, `⚠️ Не удалось отправить запрос: ${describeError(e)}`);
+      await this.pumpQueue(sessionID);
+    }
+  }
+
+  private async pumpQueue(sessionID: string): Promise<void> {
+    if (this.turns.has(sessionID)) return;
+    const queue = this.queues.get(sessionID);
+    if (!queue || queue.length === 0) {
+      this.queues.delete(sessionID);
+      return;
+    }
+    const next = queue.shift()!;
+    if (queue.length === 0) this.queues.delete(sessionID);
+    await this.startTurn(sessionID, next);
+  }
+
+  private async finishTurn(sessionID: string, kind: "ok" | "error" | "interrupted", error?: string): Promise<void> {
+    const turn = this.turns.get(sessionID);
+    if (!turn) return;
+    this.turns.delete(sessionID);
+    const chatId = turn.origin.chatId;
+    try {
+      const targets = turn.reactionMessages.length > 0
+        ? turn.reactionMessages
+        : [{ chatId: turn.origin.chatId, messageId: turn.origin.messageId }];
+      const finishReaction = async (emoji: string, ttl?: number) => {
+        for (const t of targets) await this.applyReaction(t.chatId, t.messageId, emoji, ttl);
+      };
+      if (kind === "ok") {
+        // Outbound is tool-driven only: the model answers via telegram_send / telegram_send_file.
+        // Plain final text of the turn is never projected into Telegram automatically.
+        if (turn.passed) {
+          await finishReaction("👍", this.cfg.passReactionTtlMs);
+        } else {
+          await finishReaction("");
+        }
+      } else if (kind === "interrupted") {
+        await finishReaction("");
+        await this.sendText(chatId, "⏹ Прервано.");
+      } else {
+        await finishReaction("😢");
+        await this.sendText(chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`);
+      }
+    } catch (e) {
+      this.warn("finishTurn projection failed:", describeError(e));
+    }
+    await this.pumpQueue(sessionID);
+  }
+
+  // ------------------------------------------------------------ permissions
+
+  private async permissionText(card: PermissionCard, suffix?: string): Promise<string> {
+    const head = [
+      "🔐 Запрос разрешения",
+      `Действие: ${card.action}`,
+      ...(card.resources.length ? [`Ресурсы:\n${card.resources.map((r) => "• " + r).join("\n")}`] : []),
+    ].join("\n");
+    return suffix ? `${head}\n\n${suffix}` : head;
+  }
+
+  private async handlePermissionAsked(d: any): Promise<void> {
+    const requestID = String(d.requestID ?? d.id ?? d.permissionID ?? d.permission?.id ?? "");
+    const sessionID = String(d.sessionID ?? d.permission?.sessionID ?? "");
+    if (!requestID || !sessionID) {
+      this.warn("permission.asked without request/session id:", Object.keys(d ?? {}).join(","));
+      return;
+    }
+    if (this.permissionCards.size > 50) return;
+    const action = String(d.action ?? d.permission?.action ?? "action");
+    const resources: string[] = Array.isArray(d.resources)
+      ? d.resources.map(String)
+      : Array.isArray(d.permission?.resources)
+        ? d.permission.resources.map(String)
+        : [];
+    const token = shortToken();
+    const card: PermissionCard = {
+      token,
+      requestID,
+      sessionID,
+      action,
+      resources,
+      cards: [],
+      settled: false,
+      createdAt: Date.now(),
+    };
+    this.permissionCards.set(token, card);
+    this.permByRequest.set(requestID, token);
+    const keyboard: InlineKeyboard = [[
+      { text: "✅ Один раз", callback_data: `p:${token}:once` },
+      { text: "♾ Всегда", callback_data: `p:${token}:always` },
+      { text: "❌ Отклонить", callback_data: `p:${token}:reject` },
+    ]];
+    const text = await this.permissionText(card);
+    for (const target of this.approvedChats().slice(0, 10)) {
+      try {
+        const sent = await this.api.sendMessage(target.chatId, text, { keyboard });
+        card.cards.push({ chatId: target.chatId, messageId: sent.message_id });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async handlePermissionReplied(d: any): Promise<void> {
+    const requestID = String(d.requestID ?? d.id ?? "");
+    const token = this.permByRequest.get(requestID);
+    if (!token) return;
+    const card = this.permissionCards.get(token);
+    if (!card || card.settled) return;
+    card.settled = true;
+    const reply = String(d.reply ?? d.decision ?? "?");
+    const label = reply === "reject" ? "❌ Отклонено" : reply === "always" ? "♾ Разрешено всегда" : "✅ Разрешено";
+    for (const c of card.cards) {
+      await this.api.editMessageText(c.chatId, c.messageId, await this.permissionText(card, label)).catch(() => undefined);
+    }
+  }
+
+  // ------------------------------------------------------------------ forms
+
+  private async handleFormCreated(d: any): Promise<void> {
+    const form = d.form ?? d;
+    const formID = String(form.id ?? d.formID ?? "");
+    const sessionID = String(form.sessionID ?? d.sessionID ?? "");
+    if (!formID || !sessionID) return;
+    const rawFields: any[] = Array.isArray(form.fields) ? form.fields : [];
+    const fields: FormField[] = rawFields.map((f) => ({
+      key: String(f.key ?? ""),
+      title: f.title,
+      description: f.description,
+      type: f.type,
+      required: f.required,
+      hidden: f.hidden,
+      options: Array.isArray(f.options) ? f.options : undefined,
+    }));
+    const title = String(form.title ?? "Вопрос агента");
+    const desc = typeof form.description === "string" && form.description ? `\n${form.description}` : "";
+    const fieldLines = describeFormFields(fields);
+    const visibleCount = fields.filter((f) => !f.hidden && f.type !== "external").length;
+    const hint =
+      visibleCount <= 1
+        ? "Ответьте текстом в этот чат."
+        : `Ответьте текстом, по строке на поле:\nключ: значение`;
+    const text = `❓ ${title}${desc}${fieldLines ? "\n\n" + fieldLines : ""}\n\n${hint}`;
+    const cards: CardRef[] = [];
+    for (const target of this.approvedChats().slice(0, 10)) {
+      try {
+        const sent = await this.api.sendMessage(target.chatId, text);
+        cards.push({ chatId: target.chatId, messageId: sent.message_id });
+      } catch {
+        // ignore
+      }
+    }
+    this.forms.set(formID, {
+      formID,
+      sessionID,
+      title,
+      fields,
+      cards,
+      answers: {},
+      createdAt: Date.now(),
+    });
+  }
+
+  private async consumeFormAnswer(chatId: number, text: string): Promise<boolean> {
+    const form = this.forms.values().next().value as PendingForm | undefined;
+    if (!form) return false;
+    const parsed = parseFormAnswer(form.fields, text);
+    if (!parsed.ok) {
+      await this.sendText(chatId, `Не хватает полей: ${parsed.missing.join(", ")}. Формат: ключ: значение (каждое с новой строки).`);
+      return true;
+    }
+    try {
+      await this.ctx.session.form.reply({ sessionID: form.sessionID, formID: form.formID, answer: parsed.answer });
+    } catch (e) {
+      await this.sendText(chatId, `⚠️ Не удалось отправить ответ: ${describeError(e)}`);
+      return true;
+    }
+    this.forms.delete(form.formID);
+    for (const c of form.cards) {
+      await this.api.editMessageText(c.chatId, c.messageId, `❓ ${form.title}\n\n✅ Ответ отправлен`).catch(() => undefined);
+    }
+    return true;
+  }
+
+  private async handleFormClosed(d: any, type: string): Promise<void> {
+    const formID = String(d.id ?? d.formID ?? d.form?.id ?? "");
+    const form = this.forms.get(formID);
+    if (!form) return;
+    this.forms.delete(formID);
+    const label = type === "form.replied" ? "✅ Отвечено" : "⏹ Отменено";
+    for (const c of form.cards) {
+      await this.api.editMessageText(c.chatId, c.messageId, `❓ ${form.title}\n\n${label}`).catch(() => undefined);
+    }
+  }
+
+  // --------------------------------------------------------------- outbound
+
+  private appendOutbound(chatId: number, messageId: number, text: string, mediaPath?: string): void {
+    this.archive.append({
+      chatId,
+      messageId,
+      ts: Date.now(),
+      direction: "out",
+      text,
+      ...(mediaPath ? { mediaPath } : {}),
+    });
+  }
+
+  /** Send plain message (optional Markdown → Telegram HTML, falls back to plain text on parse errors). */
+  private async sendOne(chatId: number, raw: string, opts: { replyTo?: number; markdown?: boolean } = {}): Promise<number> {
+    const useMd = opts.markdown !== false;
+    if (useMd) {
+      try {
+        const sent = await this.api.sendMessage(chatId, markdownToHtml(raw), {
+          replyTo: opts.replyTo,
+          parseMode: "HTML",
+        });
+        this.appendOutbound(chatId, sent.message_id, raw);
+        return sent.message_id;
+      } catch (e) {
+        // fall through to plain text for entity/parse errors only
+        if (!(e instanceof TelegramError)) throw e;
+      }
+    }
+    const sent = await this.api.sendMessage(chatId, raw, { replyTo: opts.replyTo });
+    this.appendOutbound(chatId, sent.message_id, raw);
+    return sent.message_id;
+  }
+
+  private async sendText(chatId: number, text: string, replyTo?: number): Promise<number[]> {
+    const ids: number[] = [];
+    for (const [i, chunk] of splitText(text, 3500).entries()) {
+      try {
+        ids.push(await this.sendOne(chatId, chunk, { replyTo: i === 0 ? replyTo : undefined }));
+      } catch (e) {
+        this.warn(`sendMessage to ${chatId} failed:`, describeError(e));
+        break;
+      }
+    }
+    return ids;
+  }
+
+  private activeTurn(): Turn | undefined {
+    return this.turns.values().next().value as Turn | undefined;
+  }
+
+  private resolveTargets(toRaw: unknown): Access[] {
+    const to = String(toRaw ?? "origin").trim();
+    const lower = to.toLowerCase();
+    if (to === "*") {
+      const all = this.approvedChats();
+      if (all.length === 0) throw new Error("Нет одобренных чатов.");
+      return all;
+    }
+    if (lower === "origin") {
+      const turn = this.activeTurn();
+      const chatId = turn?.origin.chatId;
+      if (chatId !== undefined && this.access[String(chatId)]) return [this.access[String(chatId)]];
+      const last = this.approvedChats()[0];
+      if (last) return [last];
+      throw new Error("Нет активного хода и нет одобренных чатов.");
+    }
+    const hits = this.approvedChats().filter(
+      (c) => c.alias.toLowerCase() === lower || String(c.chatId) === to || (c.title ?? "").toLowerCase() === lower,
+    );
+    if (hits.length === 0) {
+      const known = this.approvedChats().map((c) => c.alias).join(", ") || "нет";
+      throw new Error(`Чат "${to}" не найден среди одобренных. Доступные: ${known}`);
+    }
+    return hits;
+  }
+
+  // ------------------------------------------------------------- agent tools
+
+  async toolChats(): Promise<string> {
+    await this.refreshState();
+    const list = this.approvedChats();
+    if (list.length === 0) return "Одобренных чатов нет.";
+    return list
+      .map((c) => `${c.alias} — chat_id ${c.chatId} (${c.kind}${c.title ? ", " + c.title : ""})`)
+      .join("\n");
+  }
+
+  async toolSend(input: { to?: string; text?: string; replyTo?: number }): Promise<string> {
+    await this.refreshState();
+    const text = String(input?.text ?? "");
+    if (!text.trim()) throw new Error("text is required");
+    const targets = this.resolveTargets(input?.to);
+    const replyTo = Number.isFinite(Number(input?.replyTo)) && input?.replyTo ? Number(input.replyTo) : undefined;
+    const turn = this.activeTurn();
+    if (turn) turn.explicit = true;
+    const results: string[] = [];
+    for (const t of targets) {
+      const ids = await this.sendText(t.chatId, text, replyTo);
+      if (turn && ids.length > 0) turn.sent.push({ chatId: t.chatId, text });
+      results.push(`${t.alias} (chat_id ${t.chatId})${ids.length ? ` message_id=${ids.join(",")}` : " — не отправлено"}`);
+    }
+    return `Отправлено: ${results.join("; ")}`;
+  }
+
+  async toolSendFile(input: { to?: string; path?: string; caption?: string }): Promise<string> {
+    await this.refreshState();
+    const rawPath = String(input?.path ?? "").trim();
+    if (!rawPath) throw new Error("path is required");
+    const expanded = expandHome(rawPath);
+    const path = isAbsolute(expanded) ? expanded : resolve(this.ctx.location?.directory ?? process.cwd(), expanded);
+    const bytes = readFileSync(path);
+    if (bytes.length > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
+    const name = basename(path);
+    const caption = typeof input?.caption === "string" ? input.caption.trim() : undefined;
+    const targets = this.resolveTargets(input?.to);
+    const turn = this.activeTurn();
+    if (turn) turn.explicit = true;
+    const isPhoto = /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
+    const results: string[] = [];
+    for (const t of targets) {
+      try {
+        const sent = isPhoto
+          ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), caption ? markdownToHtml(caption) : undefined)
+          : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), caption ? markdownToHtml(caption) : undefined);
+        this.appendOutbound(t.chatId, sent.message_id, caption ?? `[file ${name}]`, path);
+        results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
+      } catch (e) {
+        results.push(`${t.alias} — ошибка: ${describeError(e)}`);
+      }
+    }
+    return `Отправлено: ${results.join("; ")}`;
+  }
+
+  toolPass(): string {
+    const turn = this.activeTurn();
+    if (turn) {
+      turn.explicit = true;
+      turn.passed = true;
+      return "Ок, остаюсь в этом ходу без ответа.";
+    }
+    return "Нет активного хода — отвечать некому, можно просто закончить.";
+  }
+
+  private resolveHistoryChat(chat: unknown): Access {
+    if (chat === undefined || chat === null || String(chat).trim() === "" || String(chat).toLowerCase() === "origin") {
+      return this.resolveTargets("origin")[0];
+    }
+    return this.resolveTargets(String(chat))[0];
+  }
+
+  async toolHistory(input: { chat?: string; before?: number; limit?: number }): Promise<string> {
+    await this.refreshState();
+    const target = this.resolveHistoryChat(input?.chat);
+    const msgs = this.archive.read({
+      chatId: target.chatId,
+      beforeMessageId: input?.before ? Number(input.before) : undefined,
+      limit: input?.limit ? Number(input.limit) : 20,
+    });
+    if (msgs.length === 0) return `История чата ${target.alias} пуста.`;
+    return `История ${target.alias} (${target.chatId}):\n${msgs.map(formatHistoryLine).join("\n")}`;
+  }
+
+  async toolSearch(input: { query?: string; chat?: string; limit?: number }): Promise<string> {
+    await this.refreshState();
+    const query = String(input?.query ?? "").trim();
+    if (!query) throw new Error("query is required");
+    let chatId: number | undefined;
+    if (input?.chat && String(input.chat).trim() !== "") chatId = this.resolveTargets(String(input.chat))[0].chatId;
+    const hits = this.archive.search({ chatId, query, limit: input?.limit ? Number(input.limit) : 20 });
+    if (hits.length === 0) return `Ничего не найдено по запросу "${query}".`;
+    const aliasOf = (id: number) => this.access[String(id)]?.alias ?? String(id);
+    return hits.map((m) => `[${aliasOf(m.chatId)}] ${formatHistoryLine(m)}`).join("\n");
+  }
+
+  // ------------------------------------------------------------- keepalive
+
+  private scheduleKeepAlive(): void {
+    const poke = async () => {
+      if (!this.leaseHeld || this.stopped) return;
+      try {
+        const created = await this.ctx.session.create({ title: "tg-agent keepalive" });
+        await this.ctx.session.remove({ sessionID: created.id });
+      } catch (e) {
+        this.warn("keepalive failed:", describeError(e));
+      }
+    };
+    const first = setTimeout(() => void poke(), 15_000);
+    const iv = setInterval(() => void poke(), this.cfg.keepAliveMs);
+    this.timers.push(first, iv);
+  }
+}
