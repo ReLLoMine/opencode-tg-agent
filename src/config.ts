@@ -18,6 +18,7 @@ export interface AgentConfig {
   mediaGroupDelayMs: number;
   passReactionTtlMs: number;
   permissionCardTtlMs: number;
+  ownerChatId?: number;
 }
 
 export function expandHome(p: string): string {
@@ -77,5 +78,7 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
     passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
+    ownerChatId:
+      opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,
   };
 }

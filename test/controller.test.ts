@@ -260,14 +260,16 @@ test("unapproved chat creates pending request, approval by callback unlocks it",
     });
     assert.equal(h.prompts.length, 0);
     assert.ok(h.sent.some((s) => s.chatId === 300 && /Заявка на доступ/.test(s.text)));
-    const card = h.sent.find((s) => s.chatId === -100 && /Запрос доступа/.test(s.text));
+    // card goes to private chats only, never to approved groups
+    const card = h.sent.find((s) => s.chatId === 200 && /Запрос доступа/.test(s.text));
     assert.ok(card);
+    assert.equal(h.sent.some((s) => s.chatId === -100 && /Запрос доступа/.test(s.text)), false);
     assert.ok(card!.opts.keyboard?.[0]?.[0]?.callback_data === "a:y:300");
     // callback from non-approved chat must not approve
     await h.agent.handleCallback({ id: "cb0", data: "a:y:300", message: { chat: { id: 300 } }, from: { id: 9 } });
     assert.ok(!h.agent.isApproved(300));
 
-    await h.agent.handleCallback({ id: "cb1", data: "a:y:300", message: { chat: { id: -100 } }, from: { id: 7 } });
+    await h.agent.handleCallback({ id: "cb1", data: "a:y:300", message: { chat: { id: 200 } }, from: { id: 7 } });
     assert.ok(h.agent.isApproved(300));
     assert.equal((await h.agent.toolChats()).includes("guest"), true);
     await h.agent.handleMessage({
@@ -279,6 +281,105 @@ test("unapproved chat creates pending request, approval by callback unlocks it",
     });
     assert.equal(h.prompts.length, 1);
     assert.match(h.prompts[0].text, /chat="guest"/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("access request with only group chats approved: no card in group, code hint only", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.access = {
+      "-100": { chatId: -100, kind: "supergroup", title: "Work", alias: "work", approvedAt: 1, lastUsed: 1 },
+    };
+    await h.agent.handleMessage({
+      chat: { id: 301, type: "group", title: "New Group" },
+      from: { id: 9, is_bot: false, first_name: "Guest", username: "guest" },
+      message_id: 1,
+      date: Math.floor(Date.now() / 1000),
+      text: "hi",
+    });
+    assert.equal(h.sent.some((s) => /Запрос доступа/.test(s.text)), false, "no approval card in groups");
+    assert.equal(h.sent.some((s) => s.chatId === -100), false);
+    const note = h.sent.find((s) => s.chatId === 301);
+    assert.ok(note);
+    assert.match(note!.text, /tg-approve \d{4}/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("system cards (access/permission/form) go only to the single owner private chat", async () => {
+  const h = makeHarness();
+  try {
+    // second private chat appears; explicit ownerChatId picks 250
+    h.agent.access["250"] = { chatId: 250, kind: "private", title: "Other", alias: "other", approvedAt: 2, lastUsed: 2 };
+    h.agent.cfg.ownerChatId = 250;
+
+    // permission card -> only 250
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-owner", sessionID: "s1", action: "shell", resources: ["echo hi"] },
+    });
+    const permCards = h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(permCards.length, 1);
+    assert.equal(permCards[0].chatId, 250);
+    assert.equal(h.sent.some((s) => s.chatId === 200 || s.chatId === -100), false);
+    await h.agent.handleEvent({ type: "permission.replied", data: { sessionID: "s1", requestID: "req-owner", reply: "once" } });
+
+    // form card -> only 250
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: { form: { id: "form-owner", sessionID: "s1", title: "Pick one", fields: [{ key: "x", required: true }] } },
+    });
+    const formCards = h.sent.filter((s) => /Pick one/.test(s.text));
+    assert.equal(formCards.length, 1);
+    assert.equal(formCards[0].chatId, 250);
+    await h.agent.handleEvent({ type: "form.cancelled", data: { id: "form-owner", sessionID: "s1" } });
+
+    // access-request card for a new group -> only 250
+    await h.agent.handleMessage({
+      chat: { id: 302, type: "group", title: "New Group" },
+      from: { id: 9, is_bot: false, first_name: "Guest" },
+      message_id: 1,
+      date: Math.floor(Date.now() / 1000),
+      text: "hi",
+    });
+    const accessCards = h.sent.filter((s) => /Запрос доступа/.test(s.text));
+    assert.equal(accessCards.length, 1);
+    assert.equal(accessCards[0].chatId, 250);
+    assert.equal(h.sent.some((s) => s.chatId === 200 || s.chatId === -100), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("approving from a private chat remembers it as owner chat for later cards", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.access["250"] = { chatId: 250, kind: "private", title: "Other", alias: "other", approvedAt: 2, lastUsed: 2 };
+    h.agent.access["-100"] = { chatId: -100, kind: "supergroup", title: "Work", alias: "work", approvedAt: 1, lastUsed: 1 };
+    h.agent.pending["303"] = {
+      chatId: 303,
+      kind: "group",
+      title: "Guests",
+      code: "4242",
+      requestedAt: Date.now(),
+      cards: [],
+    };
+    // owner presses Approve in private chat 250
+    await h.agent.handleCallback({ id: "cb-own", data: "a:y:303", message: { chat: { id: 250 } }, from: { id: 250 } });
+    assert.equal(h.agent.isApproved(303), true);
+    assert.equal(h.agent.ownerChatId, 250);
+    // next permission card goes to 250 only
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-after", sessionID: "s1", action: "edit", resources: ["file.ts"] },
+    });
+    const permCards = h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(permCards.length, 1);
+    assert.equal(permCards[0].chatId, 250);
+    assert.equal(h.sent.some((s) => /Запрос разрешения/.test(s.text) && s.chatId !== 250), false);
   } finally {
     h.cleanup();
   }
@@ -334,8 +435,9 @@ test("repeated updates from an unapproved chat produce only one access request a
     await h.agent.handleMessage(guestMsg(1));
     await h.agent.handleMessage(guestMsg(2));
     await h.agent.handleUpdate({ my_chat_member: { chat: { id: 301, type: "group", title: "Guests" }, new_chat_member: { status: "member" } } });
-    const cards = h.sent.filter((s) => s.chatId === -100 && /Запрос доступа/.test(s.text));
-    assert.equal(cards.length, 1, "expected exactly one approval card");
+    const cards = h.sent.filter((s) => s.chatId === 200 && /Запрос доступа/.test(s.text));
+    assert.equal(cards.length, 1, "expected exactly one approval card (private chat only)");
+    assert.equal(h.sent.some((s) => s.chatId === -100), false, "no approval card in the group");
     const notes = h.sent.filter((s) => s.chatId === 301 && /Заявка на доступ/.test(s.text));
     assert.equal(notes.length, 1, "expected exactly one note in the new chat");
     assert.equal(Object.keys(h.agent.pending).length, 1);

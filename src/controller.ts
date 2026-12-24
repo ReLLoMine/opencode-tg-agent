@@ -38,6 +38,7 @@ const K_PENDING = "tg.pending";
 const K_OFFSET = "tg.offset";
 const K_SESSION = "tg.session";
 const K_LEASE = "tg.lease";
+const K_OWNER = "tg.owner";
 const LEASE_TTL_MS = 90_000;
 const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio"]);
 
@@ -82,6 +83,7 @@ export class TgAgent {
   private pending: Record<string, PendingAccess> = {};
   private offset = 0;
   private sessionID?: string;
+  private ownerChatId?: number;
   private botId?: number;
   private botUsername?: string;
   private leaseHeld = false;
@@ -125,6 +127,8 @@ export class TgAgent {
     this.offset = Number(await kv.get(K_OFFSET).catch(() => 0)) || 0;
     const stored = await kv.get(K_SESSION).catch(() => undefined);
     if (typeof stored === "string" && stored) this.sessionID = stored;
+    const storedOwner = await kv.get(K_OWNER).catch(() => undefined);
+    if (typeof storedOwner === "number" && Number.isFinite(storedOwner)) this.ownerChatId = storedOwner;
 
     let changed = false;
     for (const id of this.cfg.chatIDs) {
@@ -682,9 +686,10 @@ export class TgAgent {
     };
     this.pending[key] = req;
     await this.savePending();
-    const approved = this.approvedChats();
+    // Access-request cards go ONLY to the single owner private chat (never groups / other privates).
+    const approvers = this.ownerTargets();
     const note =
-      approved.length === 0
+      approvers.length === 0
         ? `Заявка на доступ отправлена.\nКод: ${req.code}\nОдобрите командой /tg-approve ${req.code} в OpenCode (в каталоге агента).`
         : `Заявка на доступ отправлена. Ожидайте одобрения.\nКод: ${req.code}`;
     await this.api.sendMessage(chatId, note).catch(() => undefined);
@@ -702,7 +707,7 @@ export class TgAgent {
       { text: "❌ Отклонить", callback_data: `a:n:${chatId}` },
     ]];
     const cards = req.cards ?? [];
-    for (const target of approved.slice(0, 8)) {
+    for (const target of approvers.slice(0, 8)) {
       try {
         const sent = await this.api.sendMessage(target.chatId, cardText, { keyboard });
         if (!cards.some((c) => c.chatId === target.chatId && c.messageId === sent.message_id)) {
@@ -729,6 +734,13 @@ export class TgAgent {
     this.pending = res.pending;
     await this.saveAccess();
     await this.savePending();
+    if (
+      found.kind === "private" &&
+      this.cfg.ownerChatId === undefined &&
+      this.ownerChatId === undefined
+    ) {
+      await this.setOwnerChat(found.chatId);
+    }
     for (const c of cards) {
       await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(found)}\n✅ Одобрено`).catch(() => undefined);
     }
@@ -762,6 +774,8 @@ export class TgAgent {
         this.pending = res.pending;
         await this.saveAccess();
         await this.savePending();
+        // Whoever approves from their private chat becomes the stored owner chat.
+        if (this.access[String(chatId)]?.kind === "private") await this.setOwnerChat(chatId);
         for (const c of cards) {
           await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(req)}\n✅ Одобрено`).catch(() => undefined);
         }
@@ -973,6 +987,37 @@ export class TgAgent {
     return this.approvedChats().filter((c) => c.kind === "private");
   }
 
+  /** The single owner private chat that receives personal system cards. */
+  private ownerChat(): Access | undefined {
+    const priv = this.privateChats();
+    if (this.cfg.ownerChatId !== undefined) {
+      const c = priv.find((x) => x.chatId === this.cfg.ownerChatId);
+      if (c) return c;
+    }
+    if (this.ownerChatId !== undefined) {
+      const c = priv.find((x) => x.chatId === this.ownerChatId);
+      if (c) return c;
+    }
+    if (priv.length === 1) return priv[0];
+    if (priv.length === 0) return undefined;
+    // Prefer a self-approved private chat (chatId == approving user id), else most recently active.
+    const selfApproved = priv.find((c) => c.approvedBy !== undefined && c.approvedBy === c.chatId);
+    if (selfApproved) return selfApproved;
+    return [...priv].sort((a, b) => b.lastUsed - a.lastUsed)[0];
+  }
+
+  private ownerTargets(): Access[] {
+    const owner = this.ownerChat();
+    return owner ? [owner] : [];
+  }
+
+  private async setOwnerChat(chatId: number): Promise<void> {
+    if (this.cfg.ownerChatId !== undefined) return; // explicit config wins
+    if (this.ownerChatId === chatId) return;
+    this.ownerChatId = chatId;
+    await this.ctx.storage.set(K_OWNER, chatId).catch(() => undefined);
+  }
+
   private async deleteCards(cards: CardRef[]): Promise<void> {
     for (const c of cards) {
       await this.api.deleteMessage(c.chatId, c.messageId).catch(() => undefined);
@@ -1039,7 +1084,7 @@ export class TgAgent {
     ]];
     const text = await this.permissionText(card);
     // Permission cards are private-chat only: never spam approved groups with system requests.
-    for (const target of this.privateChats().slice(0, 10)) {
+    for (const target of this.ownerTargets()) {
       try {
         const sent = await this.api.sendMessage(target.chatId, text, { keyboard });
         card.cards.push({ chatId: target.chatId, messageId: sent.message_id });
@@ -1093,8 +1138,8 @@ export class TgAgent {
         : `Ответьте текстом, по строке на поле:\nключ: значение`;
     const text = `❓ ${title}${desc}${fieldLines ? "\n\n" + fieldLines : ""}\n\n${hint}`;
     const cards: CardRef[] = [];
-    // Form cards are private-chat only, like permission cards.
-    for (const target of this.privateChats().slice(0, 10)) {
+    // Form cards go only to the owner private chat, like permission cards.
+    for (const target of this.ownerTargets()) {
       try {
         const sent = await this.api.sendMessage(target.chatId, text);
         cards.push({ chatId: target.chatId, messageId: sent.message_id });
