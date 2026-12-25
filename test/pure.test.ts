@@ -100,6 +100,50 @@ test("parseTgMessage extracts reply snapshot: author, text/caption, media type, 
   assert.equal(noAuthor.replyToAuthor, undefined);
 });
 
+test("parseTgMessage recognizes member joined/left service messages", () => {
+  const joined = parseTgMessage({
+    chat: { id: -100, type: "group", title: "Work" },
+    from: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+    message_id: 50,
+    date: 1700000000,
+    new_chat_members: [
+      { id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" },
+      { id: 9, is_bot: false, first_name: "Petr" },
+    ],
+  })!;
+  assert.equal(joined.event, "member_joined");
+  assert.equal(joined.eventText, "В группу добавлены: Liya (@liya_bot), Petr; добавил: Vasya (@vasya)");
+  assert.equal(joined.text, "");
+
+  const left = parseTgMessage({
+    chat: { id: -100, type: "group", title: "Work" },
+    from: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+    message_id: 51,
+    date: 1700000000,
+    left_chat_member: { id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" },
+  })!;
+  assert.equal(left.event, "member_left");
+  assert.equal(left.eventText, "Участник покинул группу: Liya (@liya_bot); удалил: Vasya (@vasya)");
+
+  const selfLeft = parseTgMessage({
+    chat: { id: -100, type: "group", title: "Work" },
+    from: { id: 9, is_bot: false, first_name: "Petr" },
+    message_id: 52,
+    date: 1700000000,
+    left_chat_member: { id: 9, is_bot: false, first_name: "Petr" },
+  })!;
+  assert.equal(selfLeft.eventText, "Участник покинул группу: Petr");
+});
+
+test("buildPromptText marks service events with event attribute", () => {
+  const text = buildPromptText(
+    { chatId: -100, alias: "work", userId: 7, userName: "Vasya", messageId: 50, event: "member_joined", addressed: true },
+    "В группу добавлен: Liya (@liya_bot); добавил: Vasya (@vasya)",
+  );
+  assert.match(text, /event="member_joined"/);
+  assert.match(text, /В группу добавлен: Liya/);
+});
+
 test("buildPromptText marks messages sent by other bots", () => {
   const text = buildPromptText(
     { chatId: 1, alias: "me", userId: 555, userName: "Liya (@liya_bot)", messageId: 10, senderIsBot: true },

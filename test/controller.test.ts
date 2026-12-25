@@ -816,6 +816,45 @@ test("video and voice are downloaded to media dir and passed as path + digest co
   }
 });
 
+test("new_chat_members / left_chat_member are archived and delivered as service events", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage({
+      chat: { id: -100, type: "supergroup", title: "Work" },
+      from: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+      message_id: 90,
+      date: Math.floor(Date.now() / 1000),
+      new_chat_members: [{ id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" }],
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /event="member_joined"/);
+    assert.match(h.prompts[0].text, /addressed="no"/); // group chatter rule, groupPolicy=all still delivers
+    assert.match(h.prompts[0].text, /В группу добавлен: Liya \(@liya_bot\); добавил: Vasya \(@vasya\)/);
+    let hist = h.archive.read({ chatId: -100 });
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].event, "member_joined");
+    assert.match(hist[0].text!, /В группу добавлен: Liya/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // groupPolicy=addressed: unaddressed service event is archived only, agent not woken
+    h.agent.cfg.groupPolicy = "addressed";
+    await h.agent.handleMessage({
+      chat: { id: -100, type: "supergroup", title: "Work" },
+      from: { id: 7, is_bot: false, first_name: "Vasya", username: "vasya" },
+      message_id: 91,
+      date: Math.floor(Date.now() / 1000),
+      left_chat_member: { id: 555, is_bot: true, first_name: "Liya", username: "liya_bot" },
+    });
+    assert.equal(h.prompts.length, 1);
+    hist = h.archive.read({ chatId: -100 });
+    assert.equal(hist.length, 2);
+    assert.equal(hist[1].event, "member_left");
+    assert.match(hist[1].text!, /Участник покинул группу: Liya \(@liya_bot\); удалил: Vasya \(@vasya\)/);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("backlog messages are archived but do not trigger", async () => {
   const h = makeHarness();
   try {

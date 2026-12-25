@@ -59,6 +59,8 @@ export interface InboundMessage {
   mediaMime?: string;
   mediaSize?: number;
   mediaGroupId?: string;
+  event?: "member_joined" | "member_left";
+  eventText?: string;
   threadId?: number;
   edited: boolean;
 }
@@ -170,6 +172,21 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaSize = msg.audio.file_size;
   } else if (msg.sticker) media = "sticker";
   const text = (msg.text ?? msg.caption ?? "").toString();
+  // Service events: members added to / removed from the chat.
+  let event: InboundMessage["event"];
+  let eventText: string | undefined;
+  const userNameOf = (u: any): string => senderName(u) ?? (u?.id !== undefined ? `id=${u.id}` : "unknown");
+  if (Array.isArray(msg.new_chat_members) && msg.new_chat_members.length > 0) {
+    const added = msg.new_chat_members.map(userNameOf).join(", ");
+    const by = msg.from ? userNameOf(msg.from) : "";
+    event = "member_joined";
+    eventText = `В группу добавлен${msg.new_chat_members.length > 1 ? "ы" : ""}: ${added}${by ? `; добавил: ${by}` : ""}`;
+  } else if (msg.left_chat_member) {
+    const left = userNameOf(msg.left_chat_member);
+    const by = msg.from && msg.from.id !== msg.left_chat_member.id ? userNameOf(msg.from) : "";
+    event = "member_left";
+    eventText = `Участник покинул группу: ${left}${by ? `; удалил: ${by}` : ""}`;
+  }
   const reply = msg.reply_to_message;
   let replyToAuthor: string | undefined;
   let replyToText: string | undefined;
@@ -215,6 +232,8 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaMime,
     mediaSize,
     mediaGroupId: typeof msg.media_group_id === "string" ? msg.media_group_id : undefined,
+    event,
+    eventText,
     threadId: msg.message_thread_id,
     edited,
   };
@@ -235,6 +254,7 @@ export function buildPromptText(origin: Origin, text: string): string {
   const why = origin.addressedReason ? ` reason="${origin.addressedReason}"` : "";
   const bot = origin.botUsername ? ` bot="@${origin.botUsername}"` : "";
   const senderBot = origin.senderIsBot ? ` sender_is_bot="true"` : "";
+  const eventAttr = origin.event ? ` event="${origin.event}"` : "";
   const note =
     origin.addressed === false
       ? `\n[note: сообщение в групповом чате не адресовано тебе явно (нет упоминания @${origin.botUsername ?? "бота"} и это не ответ на твоё сообщение). Если это обычный разговор людей не про тебя — вызови telegram_pass().]\n`
@@ -243,7 +263,7 @@ export function buildPromptText(origin: Origin, text: string): string {
     ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${origin.reply.author.replace(/"/g, "'")}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
     : "";
   return (
-    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${reply}${thread}${addr}${why}${bot}]\n` +
+    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${reply}${thread}${addr}${why}${bot}]\n` +
     replyLine +
     `${text}\n` +
     `[/telegram]\n` +

@@ -37,6 +37,7 @@ export interface Origin {
   addressedReason?: string;
   botUsername?: string;
   senderIsBot?: boolean;
+  event?: string;
   reply?: { messageId: number; author?: string; text: string };
 }
 
@@ -49,6 +50,7 @@ export interface ArchivedMsg {
   userId?: number;
   userName?: string;
   text?: string;
+  event?: string;
   media?: string;
   mediaPath?: string;
   replyTo?: number;

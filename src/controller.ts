@@ -404,7 +404,7 @@ export class TgAgent {
 
     const entry = this.access[String(m.chatId)];
     entry.lastUsed = Date.now();
-    if (m.text || m.media) {
+    if (m.text || m.media || m.eventText) {
       this.archive.append({
         chatId: m.chatId,
         messageId: m.messageId,
@@ -412,8 +412,9 @@ export class TgAgent {
         direction: "in",
         userId: m.fromId,
         userName: m.fromName,
-        text: m.text || undefined,
+        text: m.text || m.eventText || undefined,
         media: m.media,
+        ...(m.event ? { event: m.event } : {}),
         replyTo: m.replyTo,
         threadId: m.threadId,
       });
@@ -435,7 +436,7 @@ export class TgAgent {
       return;
     }
 
-    const text = m.text.trim();
+    const text = (m.text || m.eventText || "").trim();
     const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
 
     if (command === "/start" || command === "/help") {
@@ -467,7 +468,7 @@ export class TgAgent {
       return;
     }
 
-    if (this.forms.size > 0 && text) {
+    if (this.forms.size > 0 && text && !m.event) {
       const consumed = await this.consumeFormAnswer(m.chatId, text);
       if (consumed) return;
     }
@@ -510,6 +511,7 @@ export class TgAgent {
       addressedReason,
       botUsername: this.botUsername,
       ...(m.fromIsBot ? { senderIsBot: true } : {}),
+      ...(m.event ? { event: m.event } : {}),
       ...(m.replyTo !== undefined
         ? { reply: { messageId: m.replyTo, author: m.replyToAuthor, text: m.replyToText ?? "" } }
         : {}),
