@@ -5,7 +5,13 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
-import { TelegramApi, TelegramError, telegramMigrationTarget, type InlineKeyboard } from "./telegram.ts";
+import {
+  TelegramApi,
+  TelegramError,
+  formatTelegramError,
+  telegramMigrationTarget,
+  type InlineKeyboard,
+} from "./telegram.ts";
 import {
   ALLOWED_REACTION_EMOJIS,
   API_RESULT_MAX_CHARS,
@@ -152,7 +158,7 @@ function shortToken(n = 6): string {
 }
 
 function describeError(e: unknown): string {
-  if (e instanceof TelegramError) return e.message;
+  if (e instanceof TelegramError) return formatTelegramError(e);
   if (e instanceof Error) return e.message;
   try {
     return JSON.stringify(e).slice(0, 500);
@@ -2091,7 +2097,13 @@ export class TgAgent {
     return { messageId: sent.message_id, chatId: effectiveChatId };
   }
 
-  private async sendText(chatId: number, text: string, replyTo?: number, threadId?: number, quote?: string): Promise<number[]> {
+  private async sendText(
+    chatId: number,
+    text: string,
+    replyTo?: number,
+    threadId?: number,
+    quote?: string,
+  ): Promise<{ ids: number[]; error?: string }> {
     const ids: number[] = [];
     let effectiveChatId = chatId;
     for (const [i, chunk] of splitText(text, 3500).entries()) {
@@ -2104,11 +2116,12 @@ export class TgAgent {
         effectiveChatId = res.chatId;
         ids.push(res.messageId);
       } catch (e) {
-        this.warn(`sendMessage to ${effectiveChatId} failed:`, describeError(e));
-        break;
+        const detail = describeError(e);
+        this.warn(`sendMessage to ${effectiveChatId} failed:`, detail);
+        return { ids, error: detail };
       }
     }
-    return ids;
+    return { ids };
   }
 
   private activeTurn(): Turn | undefined {
@@ -2287,9 +2300,18 @@ export class TgAgent {
     const results: string[] = [];
     for (const t of targets) {
       const threadId = this.threadFor(t, input?.thread);
-      const ids = await this.sendText(t.chatId, text, replyTo, threadId, quote);
+      const sent = await this.sendText(t.chatId, text, replyTo, threadId, quote);
+      const ids = sent.ids;
       if (turn && ids.length > 0) turn.sent.push({ chatId: t.chatId, text });
-      results.push(`${t.alias} (chat_id ${t.chatId})${ids.length ? ` message_id=${ids.join(",")}` : " — не отправлено"}`);
+      results.push(
+        `${t.alias} (chat_id ${t.chatId})${
+          ids.length
+            ? ` message_id=${ids.join(",")}`
+            : sent.error
+              ? ` — ошибка: ${sent.error}`
+              : " — не отправлено"
+        }`,
+      );
     }
     return `Отправлено: ${results.join("; ")}`;
   }

@@ -22,18 +22,87 @@ export function telegramMigrationTarget(e: unknown): number | undefined {
   return id;
 }
 
+export function telegramErrorHint(
+  code: number,
+  _description?: string,
+  retryAfter?: number,
+  migrateToChatId?: number,
+): string {
+  let base: string;
+  if (code === 401) {
+    base = "Неверный или отсутствующий токен бота (token): проверьте TG_AGENT_BOT_TOKEN / tokenFile.";
+  } else if (code === 429) {
+    base =
+      retryAfter !== undefined
+        ? `Слишком много запросов: повторите через ${retryAfter} с (retry_after=${retryAfter}).`
+        : "Слишком много запросов: повторите позже (используйте retry_after / Retry-After).";
+  } else if (code === 403) {
+    base = "Нет прав: бот не администратор чата или не имеет нужного права (проверьте права администратора/бота).";
+  } else if (code === 400) {
+    base = "Проверьте параметры запроса (chat_id, message_id, права/тип чата, текст/данные).";
+  } else if (code === 409) {
+    base = "Конфликт: возможно, установлен webhook или другой poller использует этот токен.";
+  } else {
+    base = "Ошибка Telegram Bot API; проверьте описание и повторите при необходимости.";
+  }
+  if (migrateToChatId !== undefined) {
+    base += ` Чат мигрирован в супергруппу: новый chat_id=${migrateToChatId}.`;
+  }
+  return base;
+}
+
+function formatTelegramErrorParts(
+  method: string,
+  code: number,
+  description: string,
+  retryAfter: number | undefined,
+  migrateToChatId: number | undefined,
+  hint: string,
+): string {
+  const lines = [`${method}: ${code} ${description}`, `code: ${code}`, `description: ${description}`];
+  if (retryAfter !== undefined) lines.push(`retry_after: ${retryAfter}`);
+  if (migrateToChatId !== undefined) lines.push(`migrate_to_chat_id: ${migrateToChatId}`);
+  lines.push(`hint: ${hint}`);
+  return lines.join("\n");
+}
+
 export class TelegramError extends Error {
+  method: string;
   code: number;
-  description?: string;
+  description: string;
   retryAfter?: number;
   migrateToChatId?: number;
+  hint: string;
   constructor(method: string, res: TgResponse) {
-    super(`${method}: ${res.error_code ?? "?"} ${res.description ?? "Telegram error"}`);
-    this.code = res.error_code ?? 0;
-    this.description = res.description;
-    this.retryAfter = res.parameters?.retry_after;
-    this.migrateToChatId = res.parameters?.migrate_to_chat_id;
+    const code = res.error_code ?? 0;
+    const description = res.description ?? "Telegram error";
+    let retryAfter = res.parameters?.retry_after;
+    if (typeof retryAfter !== "number" || !Number.isFinite(retryAfter)) {
+      const fromDesc = description.match(/retry after\s+(\d+(?:\.\d+)?)/i);
+      retryAfter = fromDesc ? Number(fromDesc[1]) : undefined;
+    }
+    const migrateToChatId = res.parameters?.migrate_to_chat_id;
+    const hint = telegramErrorHint(code, description, retryAfter, migrateToChatId);
+    super(formatTelegramErrorParts(method, code, description, retryAfter, migrateToChatId, hint));
+    this.method = method;
+    this.code = code;
+    this.description = description;
+    this.retryAfter = retryAfter;
+    this.migrateToChatId = migrateToChatId;
+    this.hint = hint;
   }
+}
+
+/** Unified readable Telegram error contract (code, description, retry_after, migrate_to_chat_id, hint). */
+export function formatTelegramError(e: TelegramError): string {
+  return formatTelegramErrorParts(
+    e.method,
+    e.code,
+    e.description,
+    e.retryAfter,
+    e.migrateToChatId,
+    e.hint,
+  );
 }
 
 export interface SendOptions {
@@ -512,7 +581,7 @@ export class TelegramApi {
     } catch (e) {
       // Let the controller migrate and retry when the group was upgraded to a supergroup.
       if (telegramMigrationTarget(e)) throw e;
-      const detail = e instanceof Error ? e.message : String(e);
+      const detail = e instanceof TelegramError ? formatTelegramError(e) : e instanceof Error ? e.message : String(e);
       console.warn(`[tg-agent] setMessageReaction failed for ${chatId}:${messageId} (${emoji || "clear"}): ${detail}`);
       return false;
     }

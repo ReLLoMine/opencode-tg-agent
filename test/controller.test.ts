@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
 import { MessageArchive } from "../src/archive.ts";
-import { TelegramApi, TelegramError } from "../src/telegram.ts";
+import { TelegramApi, TelegramError, formatTelegramError } from "../src/telegram.ts";
 import type { AgentConfig } from "../src/config.ts";
 
 function makeHarness() {
@@ -2877,6 +2877,97 @@ test("telegram_search supports from/since/until/sort and long outputs are trunca
     const found = String(await h.agent.toolSearch({ query: "длинный", chat: "me", limit: 50 }));
     assert.ok(found.length <= 4000, `search length ${found.length}`);
     assert.match(found, /…ещё \d+/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("TelegramError unified contract: fields, retry_after, migrate_to_chat_id and hints", () => {
+  const e401 = new TelegramError("sendMessage", { ok: false, error_code: 401, description: "Unauthorized" });
+  assert.equal(e401.method, "sendMessage");
+  assert.equal(e401.code, 401);
+  assert.equal(e401.description, "Unauthorized");
+  assert.match(e401.hint, /токен|token/i);
+  const f401 = formatTelegramError(e401);
+  assert.match(f401, /^sendMessage: 401 Unauth/m);
+  assert.match(f401, /code: 401/);
+  assert.match(f401, /description: Unauthorized/);
+  assert.match(f401, /hint: .*токен/i);
+
+  const e429 = new TelegramError("sendMessage", {
+    ok: false,
+    error_code: 429,
+    description: "Too Many Requests: retry after 7",
+    parameters: { retry_after: 7 },
+  });
+  assert.equal(e429.retryAfter, 7);
+  assert.match(e429.hint, /через 7 с/);
+  const f429 = formatTelegramError(e429);
+  assert.match(f429, /retry_after: 7/);
+  assert.match(f429, /hint: .*7/);
+
+  // retry_after parsed from description if parameters are absent
+  const e429b = new TelegramError("sendMessage", {
+    ok: false,
+    error_code: 429,
+    description: "Too Many Requests: retry after 4",
+  });
+  assert.equal(e429b.retryAfter, 4);
+  assert.match(e429b.hint, /4/);
+
+  const e403 = new TelegramError("deleteMessage", { ok: false, error_code: 403, description: "Forbidden: not enough rights" });
+  assert.match(e403.hint, /прав/i);
+  assert.match(e403.hint, /администратор|бот/i);
+
+  const e400 = new TelegramError("sendMessage", { ok: false, error_code: 400, description: "Bad Request: chat not found" });
+  assert.match(e400.hint, /параметр/i);
+
+  const eMig = new TelegramError("sendSticker", {
+    ok: false,
+    error_code: 400,
+    description: "Bad Request: group chat was upgraded to a supergroup chat",
+    parameters: { migrate_to_chat_id: -1005905151819 },
+  });
+  assert.equal(eMig.migrateToChatId, -1005905151819);
+  const fMig = formatTelegramError(eMig);
+  assert.match(fMig, /migrate_to_chat_id: -1005905151819/);
+  assert.match(eMig.hint, /-1005905151819/);
+});
+
+test("tool errors expose the unified Telegram error contract", async () => {
+  const h = makeHarness();
+  try {
+    const origCall = h.api.call;
+    h.api.call = async () => {
+      throw new TelegramError("getChat", {
+        ok: false,
+        error_code: 403,
+        description: "Forbidden: bot is not a member of the chat",
+      });
+    };
+    await assert.rejects(
+      () => h.agent.toolApi({ method: "getChat", params: { chat_id: -100 } }) as Promise<any>,
+      (e: any) => {
+        assert.match(e.message, /^getChat: 403 Forbidden/m);
+        assert.match(e.message, /code: 403/);
+        assert.match(e.message, /description: Forbidden: bot is not a member/);
+        assert.match(e.message, /hint: .*прав/i);
+        return true;
+      },
+    );
+    h.api.call = origCall;
+
+    h.api.sendMessage = async () => {
+      throw new TelegramError("sendMessage", {
+        ok: false,
+        error_code: 403,
+        description: "Forbidden: bot was blocked by the user",
+      });
+    };
+    const res = await h.agent.toolSend({ to: "me", text: "привет" });
+    assert.match(res, /ошибка: sendMessage: 403 Forbidden/);
+    assert.match(res, /code: 403/);
+    assert.match(res, /hint: .*прав/i);
   } finally {
     h.cleanup();
   }
