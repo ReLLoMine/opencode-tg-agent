@@ -379,10 +379,10 @@ npm run typecheck
 TTS вынесен из `opencode-tg-agent` в отдельный репозиторий:
 [**ReLLoMine/opencode-tts-plugin**](https://github.com/ReLLoMine/opencode-tts-plugin)
 (локально `~/Workplace/opencode-tts-plugin`). Он даёт инструмент `tts_synthesize({text, ...})`
-(piper ru-голоса irina/denis/natasha/dmitri/ruslan, espeak-ng fallback, характер/интонация,
+(Silero TTS v4_ru на CPU + ruaccent для ударений/ё, espeak-ng fallback, характер/интонация,
 pitch/formant/resonance, ffmpeg → ogg/opus) и возвращает путь к `.ogg` в
 `<project>/.tools/tts/out/`. Установка зависимостей — `scripts/install_tts.py` (Linux) или
-`install.ps1` (Windows) из нового репо; модели/бинари лежат в `<project>/.tools/tts/`.
+`install.ps1` (Windows) из нового репо; модели/окружения лежат в `<project>/.tools/tts/`.
 
 В Telegram-плагине TTS-опций и `telegram_tts` больше нет: сгенерированный `.ogg` агент
 отправляет голосовым через `telegram_send_file({path, voice: true})` (см. инструменты

@@ -39,8 +39,9 @@
 - стикеры/паки (`telegram_stickers`, `telegram_sticker`, `telegram_sticker_preview` с
   атласом), миграция группы в супергруппу (service-сообщение + retry по ошибке send);
 - TTS вынесен в отдельный плагин [opencode-tts-plugin](https://github.com/ReLLoMine/opencode-tts-plugin)
-  (`tts_synthesize` → ogg/opus в `.tools/tts/out`); в `opencode-tg-agent` TTS-хука больше нет,
-  агент шлёт готовый `.ogg` через `telegram_send_file({voice: true})`;
+  (`tts_synthesize`: Silero TTS v4_ru CPU + ruaccent stress/ё, espeak-ng fallback → ogg/opus
+  в `.tools/tts/out`); в `opencode-tg-agent` TTS-хука больше нет, агент шлёт готовый `.ogg`
+  через `telegram_send_file({voice: true})`;
 - Markdown: таблицы → `<pre>`, цитаты → `<blockquote>`, спойлеры, strikethrough;
 - ретеншн архива (`archiveMaxBytes`/`archiveRetentionDays`), `namespace` для инстансов;
 - кроссплатформенные относительные пути от каталога проекта (`mediaDir`, `archiveFile`).

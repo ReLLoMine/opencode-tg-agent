@@ -27,10 +27,9 @@
       "package": "/absolute/path/to/opencode-tts-plugin",
       "options": {
         "outDir": ".tools/tts/out",
-        "modelsDir": ".tools/tts/models",
-        "piperBin": ".tools/tts/venv/bin/piper",
-        "espeakBin": ".tools/tts/bin/espeak-ng",
-        "voice": "irina"
+        "voice": "aidar",
+        "stress": "auto",
+        "espeakBin": ".tools/tts/bin/espeak-ng"
       }
     }
   ]
