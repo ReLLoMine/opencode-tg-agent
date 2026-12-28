@@ -622,12 +622,13 @@ export class TgAgent {
       if (m.mediaFileId && DOWNLOADABLE_MEDIA.has(m.media)) {
         const res = await this.fetchInboundMedia(m);
         if ("skipped" in res) {
-          mediaNotes.push(`[вложение ${m.media} пропущено: ${res.skipped}]`);
+          mediaNotes.push(
+            `[вложение ${m.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(m)}]`,
+          );
         } else if (m.media === "photo" || m.media === "document") {
           files.push(res.file);
         } else {
-          const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
-          mediaNotes.push(`[вложение ${m.media}: ${res.path}${mb}]`);
+          mediaNotes.push(this.describeMediaAttachment(m, res));
         }
       } else if (!text) {
         await this.sendText(m.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
@@ -694,6 +695,30 @@ export class TgAgent {
     await this.api.setReaction(chatId, messageId, "");
   }
 
+  /** Inline prompt note for a downloaded media attachment (sticker includes file_id/pack/emoji/flags). */
+  private describeMediaAttachment(m: InboundMessage, res: { path: string; size: number }): string {
+    const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
+    let out = `[вложение ${m.media}: ${res.path}${mb}`;
+    if (m.media === "sticker") {
+      out += ` file_id=${m.mediaFileId ?? "?"}`;
+      if (m.stickerSetName) out += ` set_name=${m.stickerSetName}`;
+      if (m.stickerEmoji) out += ` emoji=${m.stickerEmoji}`;
+      if (m.stickerAnimated) out += " is_animated=true";
+      if (m.stickerVideo) out += " is_video=true";
+    }
+    return out + "]";
+  }
+
+  private stickerMetaSuffix(m: InboundMessage): string {
+    if (m.media !== "sticker") return "";
+    let s = ` file_id=${m.mediaFileId ?? "?"}`;
+    if (m.stickerSetName) s += ` set_name=${m.stickerSetName}`;
+    if (m.stickerEmoji) s += ` emoji=${m.stickerEmoji}`;
+    if (m.stickerAnimated) s += " is_animated=true";
+    if (m.stickerVideo) s += " is_video=true";
+    return s;
+  }
+
   private isGroup(m: InboundMessage): boolean {
     return m.chatType === "group" || m.chatType === "supergroup";
   }
@@ -731,12 +756,13 @@ export class TgAgent {
       if (!mm.media || !mm.mediaFileId || !DOWNLOADABLE_MEDIA.has(mm.media)) continue;
       const res = await this.fetchInboundMedia(mm);
       if ("skipped" in res) {
-        mediaNotes.push(`[вложение ${mm.media} пропущено: ${res.skipped}]`);
+        mediaNotes.push(
+          `[вложение ${mm.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(mm)}]`,
+        );
       } else if (mm.media === "photo" || mm.media === "document") {
         files.push(res.file);
       } else {
-        const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
-        mediaNotes.push(`[вложение ${mm.media}: ${res.path}${mb}]`);
+        mediaNotes.push(this.describeMediaAttachment(mm, res));
       }
     }
     const captions = msgs.map((x) => x.text.trim()).filter(Boolean);

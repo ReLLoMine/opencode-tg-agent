@@ -421,10 +421,17 @@ test("parseTgMessage: edited uses edit_date, forward origin, sticker/animation, 
   const fwdLegacy = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 7, date: 1, text: "x", forward_sender_name: "Anon" })!;
   assert.equal(fwdLegacy.forwardFrom, "Anon");
 
-  const st = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 8, date: 1, sticker: { file_id: "st1", is_video: false, is_animated: false, file_size: 10 } })!;
+  const st = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 8, date: 1, sticker: { file_id: "st1", set_name: "meme_pack", emoji: "😂", is_video: false, is_animated: false, file_size: 10 } })!;
   assert.equal(st.media, "sticker");
   assert.equal(st.mediaFileId, "st1");
   assert.equal(st.mediaName, "sticker_8.webp");
+  assert.equal(st.stickerSetName, "meme_pack");
+  assert.equal(st.stickerEmoji, "😂");
+  assert.equal(st.stickerAnimated, undefined);
+  assert.equal(st.stickerVideo, undefined);
+  const stVid = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 14, date: 1, sticker: { file_id: "stv", set_name: "vid_pack", emoji: "🔥", is_video: true, is_animated: false, file_size: 10 } })!;
+  assert.equal(stVid.stickerVideo, true);
+  assert.equal(stVid.stickerAnimated, undefined);
   const anim = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 9, date: 1, animation: { file_id: "an1", file_name: "fun.gif", mime_type: "image/gif", file_size: 20 } })!;
   assert.equal(anim.media, "animation");
   assert.equal(anim.mediaFileId, "an1");

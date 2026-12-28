@@ -1000,9 +1000,10 @@ test("stickers/animations are downloaded; polls, location, contacts and poll ans
   const h = makeHarness();
   try {
     await h.agent.handleMessage(
-      h.msg(-100, 60, "", { sticker: { file_id: "st1", is_video: false, is_animated: false, file_size: 10 } }),
+      h.msg(-100, 60, "", { sticker: { file_id: "st1", set_name: "meme_pack", emoji: "😂", is_video: false, is_animated: false, file_size: 10 } }),
     );
     assert.match(h.prompts[0].text, /\[вложение sticker: .*sticker_60\.webp/);
+    assert.match(h.prompts[0].text, /file_id=st1 set_name=meme_pack emoji=😂\]/);
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
 
     await h.agent.handleMessage(
@@ -1476,6 +1477,35 @@ test("bot commands render pretty Markdown->HTML with escaping and hints", async 
     assert.match(announcement.text, /<i>Инициатор: Vasya<\/i>/);
     assert.match(announcement.text, /Новая сессия: <code>s\d+<\/code>/);
     assert.match(announcement.text, /<i>Все одобренные чаты теперь работают в новой сессии\.<\/i>/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("incoming sticker metadata is present in media-group prompt too (file_id/set/emoji/flags)", async () => {
+  const h = makeHarness();
+  try {
+    const base = { chat: { id: 200, type: "private" }, from: { id: 7, is_bot: false, first_name: "Vasya" }, date: Math.floor(Date.now() / 1000) };
+    await h.agent.handleMessage({
+      ...base,
+      message_id: 501,
+      media_group_id: "stickers-1",
+      sticker: { file_id: "stkA", set_name: "meme_pack", emoji: "😂", is_animated: false, is_video: false, file_size: 10 },
+    });
+    await h.agent.handleMessage({
+      ...base,
+      message_id: 502,
+      media_group_id: "stickers-1",
+      sticker: { file_id: "stkB", set_name: "vid_pack", emoji: "🎉", is_animated: false, is_video: true, file_size: 20 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.prompts.length, 1);
+    const text = h.prompts[0].text;
+    assert.match(text, /file_id=stkA set_name=meme_pack emoji=😂\]/);
+    assert.match(text, /file_id=stkB set_name=vid_pack emoji=🎉 is_video=true\]/);
+    // agent can remember and resend by file_id later
+    await h.agent.toolSticker({ to: "origin", sticker: "stkA" });
+    assert.equal(h.media.filter((m) => m.kind === "sticker").at(-1).spec.fileId, "stkA");
   } finally {
     h.cleanup();
   }

@@ -61,7 +61,9 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 - **События и вложения**: `new_chat_members`/`left_chat_member` (`member_joined`/`member_left`),
   **опросы/викторины** (`poll` → `event="poll"`, голоса `poll_answer` пассивно в архив),
   **геолокация/venue/контакты** (`location`/`venue`/`contact`), **стикеры и анимации/GIF**
-  скачиваются в медиа-папку как файлы; **edited_message/edited_channel_post** архивируются
+  скачиваются в медиа-папку как файлы (в промпте для стикера: путь + `file_id`, `set_name`,
+  `emoji`, `is_animated`/`is_video` — можно запомнить и отправить позже через
+  `telegram_sticker({sticker: file_id})` или `{setName, emoji}`); **edited_message/edited_channel_post** архивируются
   как `direction: "edit"` и будят агента (`event="edited"`, текст `[сообщение отредактировано] …`);
   **пересылки** помечаются `forwarded_from="…"` в промпте и архиве; **каналы**
   (`channel_post`) поддерживаются для одобренных чатов-kind `channel`. `addressed` — по

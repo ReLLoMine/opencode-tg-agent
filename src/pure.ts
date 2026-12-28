@@ -131,6 +131,10 @@ export interface InboundMessage {
   mediaMime?: string;
   mediaSize?: number;
   mediaGroupId?: string;
+  stickerSetName?: string;
+  stickerEmoji?: string;
+  stickerAnimated?: boolean;
+  stickerVideo?: boolean;
   event?: string;
   eventText?: string;
   pollId?: string;
@@ -324,6 +328,10 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
   let mediaName: string | undefined;
   let mediaMime: string | undefined;
   let mediaSize: number | undefined;
+  let stickerSetName: string | undefined;
+  let stickerEmoji: string | undefined;
+  let stickerAnimated = false;
+  let stickerVideo = false;
   if (Array.isArray(msg.photo) && msg.photo.length > 0) {
     media = "photo";
     const largest = msg.photo[msg.photo.length - 1];
@@ -368,6 +376,10 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaName = `sticker_${msg.message_id}.${st.is_video ? "webm" : st.is_animated ? "tgs" : "webp"}`;
     mediaMime = st.is_video ? "video/webm" : st.is_animated ? "application/x-tgsticker" : "image/webp";
     mediaSize = st.file_size;
+    stickerSetName = typeof st.set_name === "string" && st.set_name ? st.set_name : undefined;
+    stickerEmoji = typeof st.emoji === "string" && st.emoji ? st.emoji : undefined;
+    stickerAnimated = st.is_animated === true;
+    stickerVideo = st.is_video === true;
   } else if (msg.animation) {
     media = "animation";
     mediaFileId = msg.animation.file_id;
@@ -481,6 +493,10 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaMime,
     mediaSize,
     mediaGroupId: typeof msg.media_group_id === "string" ? msg.media_group_id : undefined,
+    ...(stickerSetName ? { stickerSetName } : {}),
+    ...(stickerEmoji ? { stickerEmoji } : {}),
+    ...(stickerAnimated ? { stickerAnimated: true } : {}),
+    ...(stickerVideo ? { stickerVideo: true } : {}),
     event,
     eventText,
     pollId,
