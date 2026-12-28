@@ -418,59 +418,6 @@ test("loadConfig reads token file and env overrides", () => {
     assert.throws(() => loadConfig({ tokenFile, prompt: { note: 5 } }, dir), /prompt\.note must be a string/);
     assert.throws(() => loadConfig({ tokenFile, prompt: { extra: 5 } }, dir), /prompt\.extra must be a string/);
     assert.throws(() => loadConfig({ tokenFile, prompt: { template: "  " } }, dir), /prompt\.template must be a non-empty/);
-    assert.deepEqual(cfg.tts, {});
-    const cfgTts = loadConfig(
-      {
-        tokenFile,
-        tts: {
-          engine: "PIPER",
-          piperBin: ".tools/tts/venv/bin/piper",
-          piperModel: ".tools/tts/models/ru.onnx",
-          modelsDir: ".tools/tts/models",
-          espeakBin: ".tools/tts/bin/espeak-ng",
-          voice: "irina",
-          character: "cheerful",
-          rate: 1.1,
-          lengthScale: 1.2,
-          noise_scale: 0.5,
-          noiseW: 0.4,
-          sentenceSilence: 0.2,
-          pitch: 2,
-          formant: "preserved",
-          resonance: 1.5,
-          speaker: 0,
-          volume: 1.1,
-          espeakPitch: 70,
-          espeakRange: 60,
-          ssml: true,
-        },
-      },
-      dir,
-    );
-    assert.equal(cfgTts.tts.engine, "piper");
-    assert.equal(cfgTts.tts.piperBin, join(dir, ".tools/tts/venv/bin/piper"));
-    assert.equal(cfgTts.tts.piperModel, join(dir, ".tools/tts/models/ru.onnx"));
-    assert.equal(cfgTts.tts.modelsDir, join(dir, ".tools/tts/models"));
-    assert.equal(cfgTts.tts.espeakBin, join(dir, ".tools/tts/bin/espeak-ng"));
-    assert.equal(cfgTts.tts.voice, "irina");
-    assert.equal(cfgTts.tts.character, "cheerful");
-    assert.equal(cfgTts.tts.rate, 1.1);
-    assert.equal(cfgTts.tts.length_scale, 1.2);
-    assert.equal(cfgTts.tts.noise_scale, 0.5);
-    assert.equal(cfgTts.tts.noise_w, 0.4);
-    assert.equal(cfgTts.tts.sentence_silence, 0.2);
-    assert.equal(cfgTts.tts.pitch, 2);
-    assert.equal(cfgTts.tts.formant, "preserved");
-    assert.equal(cfgTts.tts.resonance, 1.5);
-    assert.equal(cfgTts.tts.speaker, 0);
-    assert.equal(cfgTts.tts.volume, 1.1);
-    assert.equal(cfgTts.tts.espeak_pitch, 70);
-    assert.equal(cfgTts.tts.espeak_range, 60);
-    assert.equal(cfgTts.tts.ssml, true);
-    assert.throws(() => loadConfig({ tokenFile, tts: "x" }, dir), /options\.tts must be an object/);
-    assert.throws(() => loadConfig({ tokenFile, tts: { engine: "bogus" } }, dir), /tts\.engine must be/);
-    assert.throws(() => loadConfig({ tokenFile, tts: { formant: "bogus" } }, dir), /tts\.formant must be/);
-    assert.throws(() => loadConfig({ tokenFile, tts: { rate: "fast" } }, dir), /tts\.rate must be a number/);
     const cfgNs = loadConfig({ tokenFile, namespace: "work" }, dir);
     assert.equal(cfgNs.archiveFile, join(dir, ".tg-agent", "work", "archive.jsonl"));
     assert.equal(cfg.passReactionEmoji, "✍");

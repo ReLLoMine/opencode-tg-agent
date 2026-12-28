@@ -38,10 +38,9 @@
   статус-реакции (`reactions.working/queued/error`, `passReactionEmoji`);
 - стикеры/паки (`telegram_stickers`, `telegram_sticker`, `telegram_sticker_preview` с
   атласом), миграция группы в супергруппу (service-сообщение + retry по ошибке send);
-- TTS `telegram_tts`: локально в `~/Workplace/Assistant/.tools/tts/` установлены piper 1.9.3
-  (ru-модели irina/denis/natasha) и espeak-ng 1.52 (fallback); опции voice/character/persona,
-  rate/speed, pitch/formant/resonance (rubberband/asetrate/EQ), length_scale/noise_scale/noise_w/
-  sentence_silence, espeak_pitch/espeak_range/ssml → ffmpeg ogg/opus → sendVoice;
+- TTS вынесен в отдельный плагин [opencode-tts-plugin](https://github.com/ReLLoMine/opencode-tts-plugin)
+  (`tts_synthesize` → ogg/opus в `.tools/tts/out`); в `opencode-tg-agent` TTS-хука больше нет,
+  агент шлёт готовый `.ogg` через `telegram_send_file({voice: true})`;
 - Markdown: таблицы → `<pre>`, цитаты → `<blockquote>`, спойлеры, strikethrough;
 - ретеншн архива (`archiveMaxBytes`/`archiveRetentionDays`), `namespace` для инстансов;
 - кроссплатформенные относительные пути от каталога проекта (`mediaDir`, `archiveFile`).

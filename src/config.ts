@@ -28,36 +28,12 @@ export interface AgentConfig {
     error: string;
   };
   prompt: PromptOptions;
-  tts: TtsConfig;
   permissionCardTtlMs: number;
   ownerChatId?: number;
   namespace: string;
   archiveMaxBytes: number;
   archiveRetentionDays: number;
   typingIntervalMs: number;
-}
-
-export interface TtsConfig {
-  engine?: string;
-  piperBin?: string;
-  piperModel?: string;
-  modelsDir?: string;
-  espeakBin?: string;
-  voice?: string;
-  character?: string;
-  speaker?: number;
-  rate?: number;
-  pitch?: number;
-  formant?: "preserved" | "shifted";
-  resonance?: number;
-  length_scale?: number;
-  noise_scale?: number;
-  noise_w?: number;
-  sentence_silence?: number;
-  volume?: number;
-  espeak_pitch?: number;
-  espeak_range?: number;
-  ssml?: boolean;
 }
 
 export const DEFAULT_STATUS_REACTIONS = {
@@ -192,87 +168,6 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
   if (promptExtra !== undefined) prompt.extra = promptExtra;
   if (promptTemplate !== undefined) prompt.template = promptTemplate;
 
-  const rawTts = opts.tts;
-  if (rawTts !== undefined && (typeof rawTts !== "object" || rawTts === null || Array.isArray(rawTts))) {
-    throw new Error("tg-agent: options.tts must be an object");
-  }
-  const ttsOpts = (rawTts ?? {}) as Record<string, unknown>;
-  const tts: TtsConfig = {};
-  const ttsString = (key: string, ...aliases: string[]): string | undefined => {
-    const raw = [key, ...aliases].map((k) => ttsOpts[k]).find((v) => v !== undefined);
-    if (raw === undefined || raw === null) return undefined;
-    if (typeof raw !== "string") throw new Error(`tg-agent: tts.${key} must be a string`);
-    const v = raw.trim();
-    return v || undefined;
-  };
-  const ttsNumber = (key: string, ...aliases: string[]): number | undefined => {
-    const raw = [key, ...aliases].map((k) => ttsOpts[k]).find((v) => v !== undefined);
-    if (raw === undefined || raw === null) return undefined;
-    const n = Number(raw);
-    if (!Number.isFinite(n)) throw new Error(`tg-agent: tts.${key} must be a number`);
-    return n;
-  };
-  const ttsPath = (key: string, alwaysPath: boolean): string | undefined => {
-    const v = ttsString(key);
-    if (v === undefined) return undefined;
-    if (alwaysPath || v.includes("/") || v.startsWith("~") || v.startsWith(".")) return absPath(v, locationDir);
-    return v;
-  };
-  const ttsEngine = ttsString("engine");
-  if (ttsEngine !== undefined) {
-    const e = ttsEngine.toLowerCase();
-    if (!["auto", "piper", "espeak-ng", "espeak", "espeakng"].includes(e)) {
-      throw new Error("tg-agent: tts.engine must be auto|piper|espeak-ng|espeak");
-    }
-    tts.engine = e;
-  }
-  const ttsPiperBin = ttsPath("piperBin", false);
-  if (ttsPiperBin) tts.piperBin = ttsPiperBin;
-  const ttsPiperModel = ttsPath("piperModel", true);
-  if (ttsPiperModel) tts.piperModel = ttsPiperModel;
-  const ttsModelsDir = ttsPath("modelsDir", true);
-  if (ttsModelsDir) tts.modelsDir = ttsModelsDir;
-  const ttsEspeakBin = ttsPath("espeakBin", false);
-  if (ttsEspeakBin) tts.espeakBin = ttsEspeakBin;
-  const ttsVoice = ttsString("voice");
-  if (ttsVoice) tts.voice = ttsVoice;
-  const ttsCharacter = ttsString("character");
-  if (ttsCharacter) tts.character = ttsCharacter;
-  for (const key of [
-    "speaker",
-    "rate",
-    "pitch",
-    "resonance",
-    "length_scale",
-    "noise_scale",
-    "noise_w",
-    "sentence_silence",
-    "volume",
-    "espeak_pitch",
-    "espeak_range",
-  ] as const) {
-    const aliases: Record<string, string[]> = {
-      length_scale: ["lengthScale"],
-      noise_scale: ["noiseScale"],
-      noise_w: ["noiseW"],
-      sentence_silence: ["sentenceSilence"],
-      espeak_pitch: ["espeakPitch"],
-      espeak_range: ["espeakRange"],
-    };
-    const v = ttsNumber(key, ...(aliases[key] ?? []));
-    if (v !== undefined) (tts as any)[key] = v;
-  }
-  const ttsFormant = ttsString("formant");
-  if (ttsFormant !== undefined) {
-    if (ttsFormant !== "preserved" && ttsFormant !== "shifted") {
-      throw new Error("tg-agent: tts.formant must be preserved|shifted");
-    }
-    tts.formant = ttsFormant;
-  }
-  if (ttsOpts.ssml !== undefined) {
-    if (typeof ttsOpts.ssml !== "boolean") throw new Error("tg-agent: tts.ssml must be a boolean");
-    tts.ssml = ttsOpts.ssml;
-  }
 
   return {
     token,
@@ -306,7 +201,6 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     passReactionEmoji,
     reactions,
     prompt,
-    tts,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     ownerChatId:
       opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,

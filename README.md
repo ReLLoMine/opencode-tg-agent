@@ -53,10 +53,6 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     одобренными чатами (`from` — источник, по умолчанию origin; `to`/`chat` — назначение,
     по умолчанию origin; `thread` → `message_thread_id` целевого топика); в архив
     назначения пишется `out`-запись `[forward <source> #<id>] <текст>` с `forwardFrom`;
-  - `telegram_tts({text, to?/chat?, thread?, replyTo?, engine?, voice?, character?/persona?, rate?/speed?, pitch?, formant?, resonance?, speaker?, length_scale?, noise_scale?, noise_w?, sentence_silence?, volume?, espeak_pitch?, espeak_range?, ssml?})` —
-    голосовые: piper (несколько ru-моделей/голосов) или espeak-ng/espeak fallback → WAV →
-    `ffmpeg` (rubberband pitch/formant, EQ resonance, libopus) → ogg/opus → `sendVoice`;
-    файл в `<mediaDir>/tts/`, архив — `[voice] <текст…>` с `mediaPath`; см. раздел TTS;
   - `telegram_since({chat?, afterMessageId?})` — новые сообщения чата после курсора
     последнего просмотра (курсор хранится в KV `tg.since` по chat_id и двигается
     автоматически; `afterMessageId` перекрывает стартовую точку, но не откатывает курсор);
@@ -294,7 +290,6 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `reactions` | `{ working: "🤔", queued: "🥱", error: "🤡" }` | статус-реакции: `working` (в работе), `queued` (в очереди), `error` (ошибка); можно также `pass` (перекрывает `passReactionEmoji`). Все значения — из Bot API allowlist реакций, при невалидном эмодзи плагин не стартует с понятной ошибкой |
 | `passReactionEmoji` | `✍` | реакция на `telegram_pass` (допустимый reaction-эмодзи Bot API; альтернатива — `reactions.pass`) |
 | `passReactionTtlMs` | 5000 | через сколько мс снимать `passReactionEmoji` после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
-| `tts` | `{}` | настройки TTS по умолчанию: `engine` (`auto`/`piper`/`espeak-ng`/`espeak`), `piperBin`, `piperModel`, `modelsDir`, `espeakBin`, `voice`, `character`, `speaker`, `rate`/`speed`, `pitch`, `formant` (`preserved`/`shifted`), `resonance`, `length_scale`/`lengthScale`, `noise_scale`/`noiseScale`, `noise_w`/`noiseW`, `sentence_silence`/`sentenceSilence`, `volume`, `espeak_pitch`, `espeak_range`, `ssml` (пути относительно каталога локации; env `TG_AGENT_PIPER_*`/`TG_AGENT_ESPEAK_BIN` — fallback; `TG_AGENT_TTS_BIN` — явный override) |
 | `permissionCardTtlMs` | 600000 | через сколько мс удалять неотвеченную permission-карточку (0 — не удалять) |
 | `ownerChatId` | авто | chat_id приватного чата владельца для всех системных карточек (иначе определяется автоматически: чат, где нажали одобрение → единственный приватный → самый свежий) |
 | `namespace` | — | префикс KV-ключей и подкаталога архива `.tg-agent/<namespace>/` (несколько инстансов/ботов) |
@@ -379,88 +374,20 @@ npm run typecheck
 [`docs/audit-and-plan.md`](docs/audit-and-plan.md). Медиа-часть — в отдельном репо
 [opencode-media-plugin](https://github.com/ReLLoMine/opencode-media-plugin).
 
-## TTS для голосовых
+## TTS для голосовых — отдельный плагин
 
-Плагин **не тянет** тяжёлые TTS-зависимости в репозиторий: инструмент `telegram_tts`
-использует локально установленные движки. На GoodPC они поставлены без root в
-`~/Workplace/Assistant/.tools/tts/`:
+TTS вынесен из `opencode-tg-agent` в отдельный репозиторий:
+[**ReLLoMine/opencode-tts-plugin**](https://github.com/ReLLoMine/opencode-tts-plugin)
+(локально `~/Workplace/opencode-tts-plugin`). Он даёт инструмент `tts_synthesize({text, ...})`
+(piper ru-голоса irina/denis/natasha/dmitri/ruslan, espeak-ng fallback, характер/интонация,
+pitch/formant/resonance, ffmpeg → ogg/opus) и возвращает путь к `.ogg` в
+`<project>/.tools/tts/out/`. Установка зависимостей — `scripts/install_tts.py` (Linux) или
+`install.ps1` (Windows) из нового репо; модели/бинари лежат в `<project>/.tools/tts/`.
 
-- `venv/` — Python-venv с `piper-tts 1.9.3` (+ `onnxruntime`, `numpy`) и бинарником `venv/bin/piper`;
-- `models/` — русские голосовые модели piper `ru_RU-irina-medium.onnx` (женский, по умолчанию),
-  `ru_RU-denis-medium.onnx` (мужской), `ru_RU-natasha-medium.onnx` (женский);
-- `espeak/espeak-ng` 1.52.0 (распакованные .deb, без установки в систему) + обёртка
-  `bin/espeak-ng` с локальными `ESPEAK_DATA_PATH`/`LD_LIBRARY_PATH`;
-- `env.sh` — экспорт `TG_AGENT_PIPER_BIN`, `TG_AGENT_PIPER_MODELS_DIR`,
-  `TG_AGENT_PIPER_MODEL`, `TG_AGENT_ESPEAK_BIN`, `TG_AGENT_PIPER_VOICE`, `PATH` для ручного
-  запуска (в OpenCode то же самое прописано в `options.tts` живого `opencode.jsonc`);
-- `samples/` — пробные wav/ogg (`piper_irina_default.wav`, `espeak_ru_default.wav`,
-  `voice_irina.wav`, `voice_denis.wav`, `voice_natasha.wav`, `espeak_ssml.wav`,
-  `rubberband_pitch_up2_preserved.wav`, `rubberband_pitch_up2_shifted.wav`,
-  `character_low_resonant.wav`, `asetrate_pitch_up2.wav` и др.) — можно послушать.
-
-Пайплайн: текст → WAV (piper или espeak-ng) → `ffmpeg` (`-af` при необходимости:
-`rubberband=pitch=...:formant=preserved|shifted` или fallback `aresample/asetrate/atempo`,
-`equalizer=f=300` для resonance) → `-c:a libopus -b:a 32k -ar 48000 -ac 1` → ogg/opus →
-`sendVoice` (с учётом `thread`/`replyTo`); файл остаётся в `<mediaDir>/tts/tts_*.ogg`,
-в архив пишется `[voice] <текст…>` с `mediaPath`.
-
-### Опции `telegram_tts`
-
-- `engine`: `auto` (по умолчанию: piper, при недоступности — espeak-ng/espeak), `piper`, `espeak-ng`, `espeak`.
-- `voice`: для piper — имя модели/алиас (`irina`, `denis`, `natasha`, `ru_RU-irina-medium`, путь к `.onnx`);
-  для espeak — голос (`ru`, `ru+f3`, ...; по умолчанию `ru`).
-- `character` / `persona`: пресет характера; явные опции перекрывают пресет:
-  - `neutral` (`normal`/`default`) — без изменений;
-  - `cheerful` (`happy`/`joyful`/`весёлый`/`радостный`) — быстрее 1.08, pitch +2 st, noise_scale 0.65, noise_w 0.45, sentence_silence 0.25;
-  - `calm` (`спокойный`) — rate 0.92, pitch −1.5 st, noise_scale 0.4, noise_w 0.25, sentence_silence 0.4;
-  - `serious` (`strict`/`строгий`) — rate 0.96, pitch −3 st, noise_scale 0.35, noise_w 0.2, resonance +1.5 dB, sentence_silence 0.3;
-  - `storyteller` (`narrator`/`рассказчик`) — rate 0.9, pitch −1 st, noise_scale 0.6, noise_w 0.4, resonance +0.8 dB, sentence_silence 0.55.
-- `rate` / `speed` (0.25–4, default 1): глобальная скорость; для piper effective
-  `length_scale = length_scale / rate`, для espeak `-s` = `175 * rate / length_scale` wpm.
-- `length_scale` (0.25–4, piper): длина фонем (больше — медленнее); комбинируется с `rate`.
-- `noise_scale` (0–2), `noise_w` (0–2): вариативность генератора/длительности фонем piper (тембр/выразительность).
-- `sentence_silence` (0–5 s, piper): пауза после каждого предложения (влияет на ритм/интонацию).
-- `speaker` (piper): id спикера для мультиспикерных моделей (у установленных ru-моделей 1 спикер).
-- `volume` (0.1–3): громкость (`--volume` piper / `-a` espeak).
-- `pitch` (−24…+24 полутонов): сдвиг тона через `ffmpeg rubberband` (fallback
-  `aresample/asetrate/atempo`), с сохранением длительности.
-- `formant`: `preserved` (по умолчанию — тембр/форманты сохраняются) или `shifted`
-  (форманты сдвигаются вместе с тоном — более «чипмэнк/персонаж»); работает в rubberband.
-- `resonance` (−12…+12 dB): EQ `equalizer=f=300` — подъём/срез «телесности»/резонанса голоса.
-- `espeak_pitch` (0–99, `-p`), `espeak_range` (0–99, `-P`) — нативная интонация espeak;
-  `ssml: true` (или текст начинается с `<speak>`) включает разметку `-m` (например
-  `<prosody rate="slow" pitch="+30%">…</prosody>`, `<break time="500ms"/>`).
-
-### Настройка путей (env/config)
-
-`options.tts` (см. пример в `examples/opencode.jsonc` и живом
-`~/Workplace/Assistant/.opencode/opencode.jsonc`): `engine`, `piperBin`, `modelsDir`,
-`espeakBin`, `voice` и любые из опций выше. Env fallback (если не задано в config):
-`TG_AGENT_TTS_ENGINE`, `TG_AGENT_TTS_VOICE`, `TG_AGENT_PIPER_BIN`,
-`TG_AGENT_PIPER_MODELS_DIR`, `TG_AGENT_PIPER_MODEL`, `TG_AGENT_PIPER_VOICE`,
-`TG_AGENT_ESPEAK_BIN`, `TG_AGENT_ESPEAK_VOICE`; `TG_AGENT_TTS_BIN` — явный
-espeak-совместимый (или piper по имени/`TG_AGENT_PIPER_MODEL`) override, полностью
-перекрывающий авто-выбор движка. Если движок/модель не найдены — понятная ошибка с
-подсказкой.
-
-### Что показали эксперименты
-
-- **Качество:** piper (`irina-medium`) звучит естественно и интонационно живо; espeak-ng
-  (`ru`) заметно роботизированнее. Объективно: TinyASR (`en-ru-uk.tzf`) распознал у piper
-  фразу «Привет! Как дела? Сегодня отличный день — давай проверим, как звучит голос.»
-  (11 слов, кроме короткого первого), у espeak-ng — 0 слов; длительности: piper ~6.9 с,
-  espeak ~5.2 с при дефолтах.
-- **Голоса piper:** `irina` ~6.85 с, `denis` ~5.90 с, `natasha` ~5.04 с — разные тембры
-  (женский/мужской/женский), выбор через `voice`/`character`.
-- **Параметры piper:** `length_scale` 0.75 / 1.0 / 1.4 → 5.58 / 6.91 / 9.13 с;
-  `sentence_silence` 0 vs 0.45 → 6.75 vs 7.70 с; `noise_scale` 0 vs 0.667 меняет waveform
-  (одинаковая длительность ~6.8 с); `noise_w` — вариативность длительности фонем.
-- **Espeak-ng:** `-s` 120 / 175 / 240 → 7.49 / 5.18 / 3.81 с; `-p` 20/50/80 меняет waveform
-  (длительность ~5.15 с); пунктуация `!` удлиняет фразу (~0.81 vs 0.77 с); SSML
-  `<prosody rate="slow" pitch="+30%">` + `<break time="500ms"/>` работает (`-m`, ~3.82 с).
-- **Pitch/formant/resonance:** rubberband сдвигает тон на +2 st без изменения длительности
-  (~6.85 с); `formant=preserved` vs `shifted` даёт разные waveform; `equalizer`
-  resonance меняет тембр; fallback `asetrate+atempo` даёт ту же длительность (~6.83 с).
+В Telegram-плагине TTS-опций и `telegram_tts` больше нет: сгенерированный `.ogg` агент
+отправляет голосовым через `telegram_send_file({path, voice: true})` (см. инструменты
+выше). Подключение нового плагина — в `~/Workplace/Assistant/.opencode/opencode.jsonc`
+(третий плагин) и в `examples/opencode.jsonc`.
 
 ## Webhook-транспорт — future (не реализован)
 
@@ -482,8 +409,8 @@ long-poll с лизой, ретраями и пейсингом — для од�
   исходящие альбомы/голосовые/редактирование/удаление/reply-цитаты, расширенный Markdown,
   ретеншн архива, `namespace` для нескольких инстансов, фильтры истории/поиска и обрезка
   вывода, единый контракт ошибок, `telegram_ask`, `telegram_since`/`telegram_context`,
-  `telegram_pin`/`telegram_unpin`/`telegram_forward`, `telegram_tts` (piper/espeak-ng
-  установлены в `~/Workplace/Assistant/.tools/tts/`).
+  `telegram_pin`/`telegram_unpin`/`telegram_forward`; TTS вынесен в отдельный
+  плагин `opencode-tts-plugin`.
 - Осталось (в основном L / инфраструктура): webhook-транспорт вместо long-poll (нужен
   публичный HTTPS/secret — оценка в разделе выше), inline-режим, web apps/платежи/звёзды,
   настоящий мультибот в одном процессе (сейчас `namespace` + отдельные копии/инстансы),
