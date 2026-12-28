@@ -30,6 +30,26 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "api",
+        description:
+          "Generic READ-ONLY Telegram Bot API call (no write methods). Allowed methods: " +
+          "getMe, getChat, getChatMember, getChatMemberCount, getChatAdministrators, getMyCommands, getStickerSet, getFile. " +
+          "Pass params as a JSON object (e.g. {chat_id: -100...} for getChat, {file_id} for getFile, {name} for getStickerSet). " +
+          "Returns the Bot API result as pretty JSON (truncated around 4000 chars). Unknown/disallowed methods return an error.",
+        input: {
+          type: "object",
+          properties: {
+            method: { type: "string", description: "Read-only Bot API method name from the allowlist" },
+            params: { type: "object", description: "Bot API parameters object (optional)", additionalProperties: true },
+          },
+          required: ["method"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolApi(input ?? {}) }),
+      });
+
+      editor.add({
         name: "commands",
         description:
           'Inspect or update the Telegram bot command menu without restarting the plugin. ' +

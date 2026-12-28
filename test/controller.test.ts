@@ -1875,3 +1875,72 @@ test("telegram_delete: clear permission error and archive unchanged; admin-capab
     h.cleanup();
   }
 });
+
+test("telegram_api: allowlisted read-only calls return JSON, disallowed methods and bad params error", async () => {
+  const h = makeHarness();
+  try {
+    const origCall = h.api.call;
+    h.api.call = async (method: string, params: any) => {
+      h.botCalls.push({ method, params });
+      if (method === "getChat") return { id: params.chat_id, type: "supergroup", title: "Work" };
+      if (method === "getMe") return { id: 777, is_bot: true, username: "mybot" };
+      return { ok: true, method };
+    };
+    const allow = [
+      "getMe",
+      "getChat",
+      "getChatMember",
+      "getChatMemberCount",
+      "getChatAdministrators",
+      "getMyCommands",
+      "getStickerSet",
+      "getFile",
+    ];
+    for (const method of allow) {
+      const res = await h.agent.toolApi({ method, params: { chat_id: -100 } });
+      const parsed = JSON.parse(res);
+      if (method === "getMe") assert.equal(parsed.username, "mybot");
+      else if (method === "getChat") assert.equal(parsed.title, "Work");
+      else assert.equal(parsed.ok, true);
+    }
+    const chatRes = JSON.parse(await h.agent.toolApi({ method: "getChat", params: { chat_id: -100 } }));
+    assert.deepEqual(chatRes, { id: -100, type: "supergroup", title: "Work" });
+    const lastCall = h.botCalls.at(-1)!;
+    assert.equal(lastCall.method, "getChat");
+    assert.deepEqual(lastCall.params, { chat_id: -100 });
+
+    const before = h.botCalls.length;
+    for (const bad of ["sendMessage", "deleteMessage", "getme", ""]) {
+      await assert.rejects(() => h.agent.toolApi({ method: bad }), /не разрешён.*read-only методы/);
+    }
+    assert.equal(h.botCalls.length, before, "disallowed methods must not call Bot API");
+    await assert.rejects(
+      () => h.agent.toolApi({ method: "getChat", params: [1, 2] as any }),
+      /params must be a JSON object/,
+    );
+    // defaults to empty params object
+    const me = JSON.parse(await h.agent.toolApi({ method: "getMe" }));
+    assert.equal(me.username, "mybot");
+    assert.ok(origCall);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_api truncates long JSON result with a clear note", async () => {
+  const h = makeHarness();
+  try {
+    h.api.call = async (method: string, params: any) => {
+      h.botCalls.push({ method, params });
+      if (method === "getStickerSet") return { name: "pack", stickers: Array.from({ length: 80 }, (_, i) => ({ file_id: `f${i}`, emoji: "😂", is_animated: false })) };
+      return {};
+    };
+    const res = await h.agent.toolApi({ method: "getStickerSet", params: { name: "pack" } });
+    assert.ok(res.length > 4000);
+    assert.ok(res.includes("… (обрезано: показано 4000 из "));
+    assert.ok(res.startsWith("{\n  \"name\": \"pack\""));
+    assert.ok(!res.includes('"file_id": "f79"'), "tail must be truncated");
+  } finally {
+    h.cleanup();
+  }
+});

@@ -7,9 +7,11 @@ import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
 import {
+  API_RESULT_MAX_CHARS,
   BOT_COMMANDS,
   HELP_TEXT_MD,
   PLUGIN_VERSION,
+  READ_ONLY_API_METHODS,
   approvePending,
   buildPromptText,
   formatChatsMd,
@@ -1848,6 +1850,30 @@ export class TgAgent {
     if (list.length === 0) return "Меню команд (getMyCommands): пусто.";
     const lines = list.map((c) => `• /${c.command} — ${c.description}`);
     return `Меню команд (getMyCommands, ${list.length}):\n${lines.join("\n")}`;
+  }
+
+  /** Generic read-only Bot API call restricted to an allowlist; returns pretty JSON (truncated if long). */
+  async toolApi(input: { method?: string; params?: Record<string, unknown> } = {}): Promise<string> {
+    const method = String(input?.method ?? "").trim();
+    if (!(READ_ONLY_API_METHODS as readonly string[]).includes(method)) {
+      throw new Error(
+        `Метод "${method || "(пусто)"}" не разрешён: telegram_api поддерживает только read-only методы: ${READ_ONLY_API_METHODS.join(", ")}.`,
+      );
+    }
+    const rawParams = input?.params;
+    if (rawParams !== undefined && rawParams !== null && (typeof rawParams !== "object" || Array.isArray(rawParams))) {
+      throw new Error("params must be a JSON object");
+    }
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    const result = await this.api.call(method, params);
+    const json = JSON.stringify(result ?? null, null, 2) ?? "null";
+    if (json.length > API_RESULT_MAX_CHARS) {
+      return (
+        json.slice(0, API_RESULT_MAX_CHARS) +
+        `\n… (обрезано: показано ${API_RESULT_MAX_CHARS} из ${json.length} символов)`
+      );
+    }
+    return json;
   }
 
   async toolChats(): Promise<string> {

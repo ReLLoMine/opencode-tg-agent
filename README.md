@@ -48,6 +48,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     (по умолчанию) вызывает `getMyCommands` и показывает текущий список; `action: "set"`
     вызывает `setMyCommands` с меню из кода (`BOT_COMMANDS`: `start`, `help`, `new`,
     `sessions`, `resume`, `chats`, `pending`, русские описания);
+  - `telegram_api({method, params?})` — generic read-only вызов Bot API по allowlist:
+    `getMe`, `getChat`, `getChatMember`, `getChatMemberCount`, `getChatAdministrators`,
+    `getMyCommands`, `getStickerSet`, `getFile`; write-методы и неизвестные методы —
+    ошибка; возвращает JSON-результат (обрезка ~4000 символов с пометкой);
   - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
     `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
     (✍ при `pass`, 😢 при ошибке).

@@ -75,6 +75,21 @@ export function formatPendingMd(
   return lines.join("\n");
 }
 
+/** Read-only Bot API methods allowed through the generic telegram_api tool. */
+export const READ_ONLY_API_METHODS = [
+  "getMe",
+  "getChat",
+  "getChatMember",
+  "getChatMemberCount",
+  "getChatAdministrators",
+  "getMyCommands",
+  "getStickerSet",
+  "getFile",
+] as const;
+
+/** Max characters of JSON returned by telegram_api (longer results are truncated with a note). */
+export const API_RESULT_MAX_CHARS = 4000;
+
 export const PLUGIN_VERSION = "0.1.0";
 
 /** Bot command menu registered in Telegram via setMyCommands. */
