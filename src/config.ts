@@ -15,7 +15,6 @@ export interface AgentConfig {
   mediaDir: string;
   keepAliveMs: number;
   startupGraceMs: number;
-  editIntervalMs: number;
   pollTimeoutSec: number;
   groupPolicy: "all" | "addressed";
   mediaGroupDelayMs: number;
@@ -96,11 +95,22 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
   // Archive lives inside the pilot project by default: <project>/.tg-agent[/<namespace>]/archive.jsonl
   const archiveDefault = join(locationDir, ".tg-agent", ...(namespace ? [namespace] : []), "archive.jsonl");
 
-  const chatIDs = Array.isArray(opts.chatIDs)
-    ? opts.chatIDs.map((v) => Number(v)).filter((v) => Number.isFinite(v))
-    : typeof opts.chatIDs === "string"
-      ? opts.chatIDs.split(/[,\s]+/).map((v) => Number(v)).filter((v) => Number.isFinite(v))
-      : [];
+  const parseChatIdList = (value: unknown): number[] => {
+    const items = Array.isArray(value)
+      ? value
+      : typeof value === "string"
+        ? value.split(/[,\s]+/)
+        : [];
+    const out: number[] = [];
+    for (const item of items) {
+      if (item === null || item === undefined) continue;
+      if (typeof item === "string" && !item.trim()) continue;
+      const n = Number(item);
+      if (Number.isFinite(n) && Number.isInteger(n) && n !== 0 && !out.includes(n)) out.push(n);
+    }
+    return out;
+  };
+  const chatIDs = parseChatIdList(opts.chatIDs);
 
   const rawReactions = opts.reactions;
   if (
@@ -187,12 +197,13 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
         : join(locationDir, ".media", "telegram"),
     keepAliveMs: Number(opts.keepAliveMs) > 0 ? Number(opts.keepAliveMs) : 45 * 60_000,
     startupGraceMs: Number(opts.startupGraceMs) >= 0 ? Number(opts.startupGraceMs) : 5_000,
-    editIntervalMs: Number(opts.editIntervalMs) > 0 ? Number(opts.editIntervalMs) : 1_200,
     pollTimeoutSec: Number(opts.pollTimeoutSec) > 0 ? Number(opts.pollTimeoutSec) : 50,
     groupPolicy: opts.groupPolicy === "addressed" ? "addressed" : "all",
     mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
     messageDebounceMs:
       opts.messageDebounceMs !== undefined &&
+      opts.messageDebounceMs !== null &&
+      !(typeof opts.messageDebounceMs === "string" && !opts.messageDebounceMs.trim()) &&
       Number.isFinite(Number(opts.messageDebounceMs)) &&
       Number(opts.messageDebounceMs) >= 0
         ? Number(opts.messageDebounceMs)
@@ -203,10 +214,20 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     prompt,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     ownerChatId:
-      opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,
+      opts.ownerChatId !== undefined &&
+      opts.ownerChatId !== null &&
+      !(typeof opts.ownerChatId === "string" && !opts.ownerChatId.trim()) &&
+      Number.isFinite(Number(opts.ownerChatId)) &&
+      Number(opts.ownerChatId) !== 0
+        ? Number(opts.ownerChatId)
+        : undefined,
     namespace,
     archiveMaxBytes: Number(opts.archiveMaxBytes) > 0 ? Number(opts.archiveMaxBytes) : 0,
     archiveRetentionDays: Number(opts.archiveRetentionDays) > 0 ? Number(opts.archiveRetentionDays) : 0,
-    typingIntervalMs: Number(opts.typingIntervalMs) > 0 ? Number(opts.typingIntervalMs) : 4_000,
+    typingIntervalMs: (() => {
+      const n = Number(opts.typingIntervalMs);
+      if (!Number.isFinite(n) || n <= 0) return 4_000;
+      return Math.min(60_000, Math.max(1_000, n));
+    })(),
   };
 }

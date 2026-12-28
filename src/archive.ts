@@ -2,6 +2,17 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSy
 import { dirname } from "node:path";
 import type { ArchivedMsg } from "./types.ts";
 
+/** Author label matching formatHistoryLine semantics (agent for outgoing/delete/agent-edit events). */
+export function archivedAuthor(m: ArchivedMsg): string {
+  const isUser =
+    m.direction === "in" ||
+    m.direction === "reaction" ||
+    m.direction === "poll_answer" ||
+    m.direction === "ask" ||
+    (m.direction === "edit" && (m.userId !== undefined || m.userName !== undefined));
+  return isUser ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
+}
+
 export interface ArchiveOptions {
   maxBytes?: number;
   retentionDays?: number;
@@ -46,12 +57,12 @@ export class MessageArchive {
     this.loadSeen();
     const key = this.key(msg);
     if (this.seen.has(key)) return;
-    this.seen.add(key);
     try {
       appendFileSync(this.file, JSON.stringify(msg) + "\n", "utf8");
+      this.seen.add(key);
       if (this.maxBytes > 0 || this.retentionDays > 0) this.prune();
     } catch {
-      // archive must never break message flow
+      // archive must never break message flow; keep the key unseen so a retry can still append
     }
   }
 
@@ -150,10 +161,8 @@ export class MessageArchive {
       if (input.since !== undefined && !(m.ts >= input.since)) return false;
       if (input.until !== undefined && !(m.ts <= input.until)) return false;
       if (fromRaw) {
-        const who =
-          m.userName ??
-          (m.direction === "out" ? "agent" : m.direction === "delete" || m.direction === "ask" ? "" : "");
-        const hay = `${who} ${m.userId ?? ""} ${m.forwardFrom ?? ""}`.toLowerCase();
+        const who = archivedAuthor(m);
+        const hay = `${who} ${m.userName ?? ""} ${m.userId ?? ""} ${m.forwardFrom ?? ""}`.toLowerCase();
         if (!hay.includes(fromRaw) && !(fromNeedle && hay.includes(fromNeedle))) return false;
       }
       if (terms.length > 0) {
@@ -168,7 +177,7 @@ export class MessageArchive {
                 : m.direction === "ask"
                   ? "ask answer"
                   : "";
-        const hay2 = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
+        const hay2 = `${m.text ?? ""} ${m.userName ?? ""} ${archivedAuthor(m)} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
         if (!terms.every((t) => hay2.includes(t))) return false;
       }
       return true;
@@ -256,7 +265,7 @@ export class MessageArchive {
               : m.direction === "ask"
                 ? "ask answer"
                 : "";
-      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
+      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${archivedAuthor(m)} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
     hits.sort((a, b) => b.ts - a.ts);

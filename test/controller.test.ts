@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
@@ -20,7 +20,6 @@ function makeHarness() {
     mediaDir: join(dir, "media"),
     keepAliveMs: 45 * 60_000,
     startupGraceMs: 5000,
-    editIntervalMs: 0,
     pollTimeoutSec: 1,
     groupPolicy: "all",
     mediaGroupDelayMs: 5,
@@ -2714,6 +2713,10 @@ test("telegram_ask stop settles pending ask and clears timer", async () => {
     const res = await p;
     assert.match(res, /Плагин остановлен/);
     assert.equal(h.agent.pendingAsks.size, 0);
+    const askMsg = h.sent.find((x) => /Ждём/.test(x.text))!;
+    assert.ok(askMsg);
+    const edit = h.editKeyboards.filter((e) => e.chatId === 200 && e.messageId === askMsg.messageId).at(-1);
+    assert.deepEqual(edit?.keyboard, [], "stop must remove inline buttons");
   } finally {
     h.cleanup();
   }
@@ -3077,6 +3080,537 @@ test("telegram_forward forwards between chats, passes destination topic, and arc
         assert.match(e.message, /hint: .*параметр/i);
         return true;
       },
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("bootstrap chatIDs are not treated as private until confirmed; kind/title update on first update", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.pollLoop = async () => {};
+    h.agent.eventLoop = async () => {};
+    h.agent.scheduleKeepAlive = () => {};
+    h.agent.setupBotInfo = async () => {};
+    h.agent.access = {};
+    h.agent.cfg.chatIDs = [-300, 400];
+    await h.agent.start();
+    assert.equal(h.agent.access["-300"].bootstrap, true);
+    assert.equal(h.agent.access["-300"].kind, "group");
+    assert.equal(h.agent.access["-300"].alias, "chat-300");
+    assert.equal(h.agent.access["400"].bootstrap, true);
+    assert.equal(h.agent.ownerChat(), undefined, "unconfirmed bootstrap must not become owner private chat");
+    assert.deepEqual(h.agent.privateChats(), []);
+
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-boot", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.sent.filter((x) => /Запрос разрешения/.test(x.text)).length, 0);
+
+    await h.agent.handleMessage(
+      h.msg(-300, 1, "hello group", { chat: { id: -300, type: "group", title: "Boot Group" } }),
+    );
+    const group = h.agent.access["-300"];
+    assert.equal(group.bootstrap, undefined);
+    assert.equal(group.kind, "group");
+    assert.equal(group.title, "Boot Group");
+    assert.deepEqual(h.agent.privateChats().map((c: any) => c.chatId), []);
+    assert.equal(h.agent.ownerChat(), undefined);
+
+    await h.agent.handleMessage(h.msg(400, 2, "hello private"));
+    const priv = h.agent.access["400"];
+    assert.equal(priv.bootstrap, undefined);
+    assert.equal(priv.kind, "private");
+    assert.equal(priv.title, "Me");
+    assert.equal(h.agent.ownerChat()?.chatId, 400);
+
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-boot2", sessionID: "s1", action: "shell", resources: ["pwd"] },
+    });
+    const cards = h.sent.filter((x) => /Запрос разрешения/.test(x.text));
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].chatId, 400);
+    await h.agent.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("form answers are bound to owner chat and formID; other chats proceed normally", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.access["400"] = {
+      chatId: 400,
+      kind: "private",
+      title: "Second",
+      alias: "second",
+      approvedAt: 1,
+      lastUsed: 1,
+    };
+    h.agent.cfg.ownerChatId = 400;
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: {
+        form: { id: "form-400", sessionID: "s1", title: "Form 400", fields: [{ key: "x", required: true }] },
+      },
+    });
+    h.agent.cfg.ownerChatId = 200;
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: {
+        form: { id: "form-200", sessionID: "s1", title: "Form 200", fields: [{ key: "y", required: true }] },
+      },
+    });
+    assert.ok(h.sent.some((s) => s.chatId === 400 && /Form 400/.test(s.text)));
+    assert.ok(h.sent.some((s) => s.chatId === 200 && /Form 200/.test(s.text)));
+
+    // a group message is not a form answer and reaches the agent as usual
+    await h.agent.handleMessage(h.msg(-100, 500, "just a message"));
+    assert.equal(h.formReplies.length, 0);
+    assert.equal(h.prompts.length, 1);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // answer from 400 answers only form-400
+    await h.agent.handleMessage(h.msg(400, 501, "alpha"));
+    assert.deepEqual(h.formReplies, [{ sessionID: "s1", formID: "form-400", answer: { x: "alpha" } }]);
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.agent.forms.has("form-400"), false);
+    assert.equal(h.agent.forms.has("form-200"), true);
+
+    // answer from 200 answers remaining form-200
+    await h.agent.handleMessage(h.msg(200, 502, "beta"));
+    assert.deepEqual(h.formReplies[1], { sessionID: "s1", formID: "form-200", answer: { y: "beta" } });
+    assert.equal(h.agent.forms.size, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("permission cards clean routing entries and cap active cards without blocking new ones", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-settle", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.agent.permissionCards.size, 1);
+    assert.equal(h.agent.permByRequest.size, 1);
+    const card = h.sent.find((s) => /Запрос разрешения/.test(s.text))!;
+    const token = String(card.opts.keyboard[0][0].callback_data).split(":")[1];
+    await h.agent.handleCallback({
+      id: "c1",
+      data: `p:${token}:once`,
+      message: { chat: { id: 200 }, message_id: card.messageId },
+      from: { id: 7 },
+    });
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.equal(h.agent.permissionTimers.size, 0);
+
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-reply", sessionID: "s1", action: "edit", resources: ["a"] },
+    });
+    await h.agent.handleEvent({
+      type: "permission.replied",
+      data: { sessionID: "s1", requestID: "req-reply", reply: "once" },
+    });
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+
+    h.agent.cfg.permissionCardTtlMs = 20;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-exp", sessionID: "s1", action: "edit", resources: ["b"] },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.equal(h.agent.permissionTimers.size, 0);
+
+    h.agent.cfg.permissionCardTtlMs = 600_000;
+    h.deleted.length = 0;
+    const sentBefore = h.sent.length;
+    for (let i = 0; i < 55; i++) {
+      await h.agent.handleEvent({
+        type: "permission.asked",
+        data: { id: `req-cap-${i}`, sessionID: "s1", action: "shell", resources: [`cmd-${i}`] },
+      });
+    }
+    assert.equal(h.agent.permissionCards.size, 50);
+    assert.equal(h.agent.permByRequest.size, 50);
+    const capCards = h.sent.slice(sentBefore).filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(capCards.length, 55, "cap must evict old cards instead of blocking new ones");
+    assert.ok(h.agent.permByRequest.has("req-cap-54"));
+    assert.equal(h.agent.permByRequest.has("req-cap-0"), false);
+    assert.ok(h.deleted.length >= 5, "evicted cards should be removed from chat");
+    await h.agent.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("inbound media archives one record with mediaPath for single, debounce and album; file URI encoded", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.mediaDir = join(h.ctx.location.directory, "media dir#1");
+    await h.agent.handleMessage(h.msg(200, 600, "photo caption", { photo: [{ file_id: "p1" }] }));
+    let hist = h.archive.read({ chatId: 200, limit: 100 }).filter((m) => m.direction === "in" && m.messageId === 600);
+    assert.equal(hist.length, 1);
+    assert.ok(hist[0].mediaPath && existsSync(hist[0].mediaPath));
+    assert.equal(h.prompts[0].files.length, 1);
+    assert.ok(h.prompts[0].files[0].uri.startsWith("file://"));
+    assert.ok(h.prompts[0].files[0].uri.includes("%20"));
+    assert.ok(!h.prompts[0].files[0].uri.includes(" "));
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    h.agent.cfg.messageDebounceMs = 30;
+    await h.agent.handleMessage(h.msg(200, 601, "deferred", { photo: [{ file_id: "p2" }] }));
+    await new Promise((r) => setTimeout(r, 70));
+    hist = h.archive.read({ chatId: 200, limit: 100 }).filter((m) => m.direction === "in" && m.messageId === 601);
+    assert.equal(hist.length, 1);
+    assert.ok(hist[0].mediaPath && existsSync(hist[0].mediaPath));
+    assert.equal(h.prompts.length, 2);
+    assert.match(h.prompts[1].text, /deferred/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    h.agent.cfg.messageDebounceMs = 0;
+    const base = {
+      chat: { id: 200, type: "private" },
+      from: { id: 7, is_bot: false, first_name: "Vasya" },
+      date: Math.floor(Date.now() / 1000),
+    };
+    await h.agent.handleMessage({ ...base, message_id: 610, media_group_id: "alb-doc", photo: [{ file_id: "a1" }] });
+    await h.agent.handleMessage({ ...base, message_id: 611, media_group_id: "alb-doc", photo: [{ file_id: "a2" }] });
+    await new Promise((r) => setTimeout(r, 40));
+    const alb = h.archive
+      .read({ chatId: 200, limit: 100 })
+      .filter((m) => m.direction === "in" && (m.messageId === 610 || m.messageId === 611));
+    assert.equal(alb.length, 2);
+    for (const rec of alb) assert.ok(rec.mediaPath && existsSync(rec.mediaPath));
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("concurrent triggers serialize session creation and queue order", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = undefined;
+    let createCalls = 0;
+    const origCreate = h.ctx.session.create;
+    h.ctx.session.create = async (arg: any) => {
+      createCalls++;
+      await new Promise((r) => setTimeout(r, 20));
+      return origCreate.call(h.ctx.session, arg);
+    };
+    await Promise.all([
+      h.agent.handleMessage(h.msg(-100, 700, "first")),
+      h.agent.handleMessage(h.msg(200, 701, "second")),
+    ]);
+    assert.equal(createCalls, 1);
+    assert.equal(h.agent.sessionID, "s1");
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.prompts[0].sessionID, "s1");
+    assert.match(h.prompts[0].text, /first/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    assert.equal(h.prompts.length, 2);
+    assert.equal(h.prompts[1].sessionID, "s1");
+    assert.match(h.prompts[1].text, /second/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("approved aliases are unique; title lookup removed; ambiguous alias rejected", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.pending["901"] = { chatId: 901, kind: "private", title: "Dup Chat", code: "1111", requestedAt: 1, cards: [] };
+    h.agent.pending["902"] = { chatId: 902, kind: "private", title: "Dup Chat", code: "2222", requestedAt: 1, cards: [] };
+    await h.agent.approveByCode("1111");
+    await h.agent.approveByCode("2222");
+    assert.equal(h.agent.access["901"].alias, "dup-chat");
+    assert.equal(h.agent.access["902"].alias, "dup-chat-2");
+    h.sent.length = 0;
+    const res = await h.agent.toolSend({ to: "dup-chat", text: "only one" });
+    assert.match(res, /901/);
+    assert.equal(h.sent.filter((s) => s.chatId === 901).length, 1);
+    assert.equal(h.sent.filter((s) => s.chatId === 902).length, 0);
+    await assert.rejects(() => h.agent.toolSend({ to: "Dup Chat", text: "by title" }), /не найден/);
+    h.agent.access["902"].alias = "dup-chat";
+    await assert.rejects(() => h.agent.toolSend({ to: "dup-chat", text: "x" }), /Неоднозначный алиас/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("TelegramApi multipart/album retries 429/5xx and handles non-JSON 502 safely", async () => {
+  let t = 0;
+  const sleeps: number[] = [];
+  let calls = 0;
+  const responses = [
+    tgRes(502, null, {}, "Bad Gateway"),
+    tgRes(429, { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 1 } }),
+    tgRes(200, { ok: true, result: { message_id: 77 } }),
+  ];
+  (responses[0] as any).json = async () => {
+    throw new Error("not json");
+  };
+  const api = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async (url: string, init: any) => {
+      calls++;
+      assert.ok(url.endsWith("/sendPhoto"));
+      assert.ok(init.body instanceof FormData);
+      return responses.shift()!;
+    }) as any,
+    {
+      maxAttempts: 4,
+      maxRetryWaitMs: 5000,
+      now: () => t,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      rateLimit: false,
+    },
+  );
+  const res = await api.sendPhoto(1, "a.jpg", new Uint8Array([1]), "cap");
+  assert.deepEqual(res, { message_id: 77 });
+  assert.equal(calls, 3);
+  assert.deepEqual(sleeps, [500, 1000]);
+
+  let albumCalls = 0;
+  let t2 = 0;
+  const albumResponses = [
+    tgRes(502, null, {}, "Bad Gateway"),
+    tgRes(200, { ok: true, result: [{ message_id: 1 }, { message_id: 2 }] }),
+  ];
+  (albumResponses[0] as any).json = async () => {
+    throw new Error("not json");
+  };
+  const api2 = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async (url: string, init: any) => {
+      albumCalls++;
+      assert.ok(url.endsWith("/sendMediaGroup"));
+      assert.ok(init.body instanceof FormData);
+      return albumResponses.shift()!;
+    }) as any,
+    {
+      maxAttempts: 3,
+      retryBackoffMs: 10,
+      maxRetryWaitMs: 1000,
+      now: () => t2,
+      sleep: async (ms: number) => {
+        t2 += ms;
+      },
+      rateLimit: false,
+    },
+  );
+  const alb = await api2.sendMediaGroup(1, [{ kind: "photo", filename: "a.jpg", bytes: new Uint8Array([1]) }]);
+  assert.deepEqual(alb, [{ message_id: 1 }, { message_id: 2 }]);
+  assert.equal(albumCalls, 2);
+});
+
+test("/new and /resume clear working/queued status reactions before dropping turns/queues", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 800, "active"));
+    await h.agent.handleMessage(h.msg(200, 801, "queued"));
+    const react = (chatId: number, mid: number) =>
+      h.reactions.filter((r) => r.chatId === chatId && r.messageId === mid).map((r) => r.emoji);
+    assert.deepEqual(react(-100, 800), ["🤔"]);
+    assert.deepEqual(react(200, 801), ["🥱"]);
+    await h.agent.handleMessage(h.msg(200, 802, "/new"));
+    assert.deepEqual(react(-100, 800), ["🤔", ""]);
+    assert.deepEqual(react(200, 801), ["🥱", ""]);
+    assert.equal(h.agent.sessionID, "s2");
+    assert.equal(h.agent.turns.size, 0);
+    assert.equal(h.agent.queues.size, 0);
+
+    await h.agent.handleMessage(h.msg(-100, 803, "active2"));
+    await h.agent.handleMessage(h.msg(200, 804, "queued2"));
+    assert.deepEqual(react(-100, 803), ["🤔"]);
+    assert.deepEqual(react(200, 804), ["🥱"]);
+    await h.agent.handleMessage(h.msg(200, 805, "/resume s1"));
+    assert.equal(h.agent.sessionID, "s1");
+    assert.deepEqual(react(-100, 803), ["🤔", ""]);
+    assert.deepEqual(react(200, 804), ["🥱", ""]);
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("TelegramPacer does not let a chat waiting 1s block unrelated chats", async () => {
+  let now = 0;
+  const pending: Array<{ ms: number; resolve: () => void }> = [];
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) =>
+      pending.push({
+        ms,
+        resolve: () => {
+          now += ms;
+          resolve();
+        },
+      }),
+    );
+  const calls: Array<{ chatId: number; t: number }> = [];
+  const api = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async (_url: string, init: any) => {
+      const body = JSON.parse(String(init.body));
+      calls.push({ chatId: Number(body.chat_id), t: now });
+      return tgRes(200, { ok: true, result: { message_id: 1 } });
+    }) as any,
+    {
+      now: () => now,
+      sleep,
+      rateLimit: { chatPerSec: 1, globalPerSec: 30, groupPerMin: 20 },
+    },
+  );
+  await api.sendMessage(200, "a");
+  assert.deepEqual(calls, [{ chatId: 200, t: 0 }]);
+  const p2 = api.sendMessage(200, "b");
+  const p3 = api.sendMessage(300, "c");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pending.length, 2, "both waits should be parked independently");
+  const slowIdx = pending.findIndex((e) => e.ms >= 900);
+  const fastIdx = pending.findIndex((e) => e.ms < 900);
+  assert.ok(slowIdx >= 0 && fastIdx >= 0);
+  pending[fastIdx].resolve();
+  await p3;
+  assert.ok(calls.some((c) => c.chatId === 300 && c.t < 1000), "chat 300 sent without waiting for chat 200");
+  assert.ok(!calls.some((c) => c.chatId === 200 && c.t > 0), "chat 200 second message still waits");
+  pending[slowIdx].resolve();
+  await p2;
+  assert.ok(calls.some((c) => c.chatId === 200 && c.t >= 1000));
+});
+
+test("TelegramApi redacts bot token from network error messages", async () => {
+  const token = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+  const api = new TelegramApi(
+    "https://api.telegram.org",
+    token,
+    (async (url: string) => {
+      throw new Error(`connect failed ${url}`);
+    }) as any,
+    { maxAttempts: 1, rateLimit: false },
+  );
+  await assert.rejects(
+    () => api.sendMessage(1, "x"),
+    (e: any) => {
+      assert.ok(!String(e.message).includes(token));
+      assert.match(String(e.message), /\*\*\*/);
+      return true;
+    },
+  );
+});
+
+test("telegram_ask tracks pending before send, removes keyboard on stop, rejects when stopped", async () => {
+  const h = makeHarness();
+  try {
+    let releaseSend: (() => void) | undefined;
+    const origSend = h.api.sendMessage;
+    h.api.sendMessage = async (chatId: number, text: string, opts: any = {}) => {
+      if (/Ждём ответ/.test(text)) {
+        await new Promise<void>((r) => {
+          releaseSend = () => r();
+        });
+      }
+      return origSend(chatId, text, opts);
+    };
+    const p = h.agent.toolAsk({ text: "Ждём ответ", options: ["A"], to: "me", timeoutSec: 5 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(h.agent.pendingAsks.size, 1, "ask is tracked before the send resolves");
+    await h.agent.stop();
+    releaseSend!();
+    const res = await p;
+    assert.match(res, /Плагин остановлен/);
+    assert.equal(h.agent.pendingAsks.size, 0);
+    const askMsg = h.sent.find((s) => /Ждём ответ/.test(s.text))!;
+    const edit = h.editKeyboards.filter((e) => e.chatId === 200 && e.messageId === askMsg.messageId).at(-1);
+    assert.deepEqual(edit?.keyboard, [], "keyboard removed after stop during send");
+    await assert.rejects(
+      () => h.agent.toolAsk({ text: "q", options: ["A"], to: "me" }),
+      /Плагин остановлен/,
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_context truncates long windows to ~4000 chars with omitted note", async () => {
+  const h = makeHarness();
+  try {
+    for (let id = 1; id <= 45; id++) {
+      h.archive.append({
+        chatId: -100,
+        messageId: id,
+        ts: id,
+        direction: "in",
+        userName: "Vasya",
+        text: `#${id} ` + "x".repeat(200),
+      });
+    }
+    const res = await h.agent.toolContext({ chat: "work", messageId: 23, before: 20, after: 20 });
+    assert.ok(res.length <= 4000, `context length ${res.length}`);
+    assert.match(res, /…ещё \d+/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("unbounded maps have LRU caps (pollMeta, stickerSets)", async () => {
+  const h = makeHarness();
+  try {
+    const old = Math.floor(Date.now() / 1000) - 3600;
+    for (let i = 0; i < 600; i++) {
+      await h.agent.handleMessage({
+        chat: { id: -100, type: "supergroup", title: "Work" },
+        from: { id: 7, is_bot: false, first_name: "V" },
+        message_id: 1000 + i,
+        date: old,
+        poll: { id: `poll-${i}`, question: "q", options: [{ text: "a" }], type: "regular" },
+      });
+    }
+    assert.ok(h.agent.pollMeta.size <= 500);
+    assert.equal(h.agent.pollMeta.has("poll-0"), false);
+    assert.equal(h.agent.pollMeta.has("poll-599"), true);
+    h.api.call = async (method: string, params: any) =>
+      method === "getStickerSet"
+        ? {
+            name: params.name,
+            title: params.name,
+            sticker_type: "regular",
+            stickers: [{ file_id: "f", type: "regular" }],
+          }
+        : [];
+    for (let i = 0; i < 30; i++) await h.agent.getStickerPack(`pack_${i}`);
+    assert.ok(h.agent.stickerSets.size <= 40);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_send_file rejects oversized outbound files before reading contents", async () => {
+  const h = makeHarness();
+  try {
+    const p = join(h.ctx.location.directory, "big.bin");
+    writeFileSync(p, "");
+    truncateSync(p, 50 * 1024 * 1024 + 1);
+    await assert.rejects(() => h.agent.toolSendFile({ to: "me", path: p }), /too large/);
+    await assert.rejects(
+      () => h.agent.toolSendFile({ to: "me", files: [p, p] }),
+      /too large/,
     );
   } finally {
     h.cleanup();

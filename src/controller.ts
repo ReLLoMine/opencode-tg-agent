@@ -2,13 +2,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import {
   TelegramApi,
   TelegramError,
   formatTelegramError,
+  redactToken,
   telegramMigrationTarget,
   type InlineKeyboard,
 } from "./telegram.ts";
@@ -44,6 +45,7 @@ import {
   resolveSessionArg,
   shortenForCard,
   splitText,
+  uniqueAlias,
   type InboundMessage,
 } from "./pure.ts";
 import {
@@ -81,6 +83,32 @@ const LEASE_TTL_MS = 90_000;
 const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio", "sticker", "animation"]);
 const STICKER_CACHE_TTL_MS = 3_600_000;
 const STICKER_EXT_RE = /\.(webp|tgs|webm)$/i;
+const PERMISSION_CARD_MAX = 50;
+const POLL_META_MAX = 500;
+const STICKER_SETS_MAX = 40;
+const STICKER_PREVIEW_CACHE_MAX = 500;
+const CURRENT_REACTION_MAX = 1_000;
+const AGENT_REACTION_KEYS_MAX = 1_000;
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const first = map.keys().next().value as K | undefined;
+    if (first === undefined) break;
+    map.delete(first);
+  }
+}
+
+function lruAdd(set: Set<string>, key: string, max: number): void {
+  set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    const first = set.values().next().value as string | undefined;
+    if (first === undefined) break;
+    set.delete(first);
+  }
+}
 
 function dirStats(dir: string): { bytes: number; files: number } {
   let bytes = 0;
@@ -158,13 +186,17 @@ function shortToken(n = 6): string {
 }
 
 function describeError(e: unknown): string {
-  if (e instanceof TelegramError) return formatTelegramError(e);
-  if (e instanceof Error) return e.message;
-  try {
-    return JSON.stringify(e).slice(0, 500);
-  } catch {
-    return String(e);
+  let text: string;
+  if (e instanceof TelegramError) text = formatTelegramError(e);
+  else if (e instanceof Error) text = e.message;
+  else {
+    try {
+      text = JSON.stringify(e).slice(0, 500);
+    } catch {
+      text = String(e);
+    }
   }
+  return redactToken(text);
 }
 
 export class TgAgent {
@@ -205,6 +237,7 @@ export class TgAgent {
   private reactionToken = 0;
   private timers: Array<ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>> = [];
   private stopped = false;
+  private sessionLock: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly ctx: any,
@@ -213,12 +246,23 @@ export class TgAgent {
     private readonly archive: MessageArchive,
   ) {}
 
+  private redactArgs(args: unknown[]): unknown[] {
+    return args.map((a) => {
+      if (typeof a === "string") return redactToken(a, this.cfg.token);
+      if (a instanceof Error) {
+        if (this.cfg.token) a.message = redactToken(a.message, this.cfg.token);
+        return a;
+      }
+      return a;
+    });
+  }
+
   log(...args: unknown[]): void {
-    console.log("[tg-agent]", ...args);
+    console.log("[tg-agent]", ...this.redactArgs(args));
   }
 
   warn(...args: unknown[]): void {
-    console.warn("[tg-agent]", ...args);
+    console.warn("[tg-agent]", ...this.redactArgs(args));
   }
 
   private get ctxSession() {
@@ -242,16 +286,26 @@ export class TgAgent {
     if (typeof storedOwner === "number" && Number.isFinite(storedOwner)) this.ownerChatId = storedOwner;
 
     let changed = false;
+    // Upgrade legacy bootstrap entries written by older versions without the bootstrap flag.
+    for (const [key, entry] of Object.entries(this.access)) {
+      if (entry && entry.title === "bootstrap" && !entry.bootstrap) {
+        entry.bootstrap = true;
+        entry.kind = entry.chatId < 0 ? "group" : "private";
+        entry.alias = uniqueAlias(undefined, entry.chatId, Object.fromEntries(Object.entries(this.access).filter(([k]) => k !== key)));
+        changed = true;
+      }
+    }
     for (const id of this.cfg.chatIDs) {
       const key = String(id);
       if (!this.access[key]) {
         this.access[key] = {
           chatId: id,
-          kind: "private",
+          kind: id < 0 ? "group" : "private",
           title: "bootstrap",
-          alias: `chat${id}`,
+          alias: uniqueAlias(undefined, id, this.access),
           approvedAt: Date.now(),
           lastUsed: Date.now(),
+          bootstrap: true,
         };
         changed = true;
       }
@@ -296,11 +350,14 @@ export class TgAgent {
     this.messageDebounce.clear();
     for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
     this.reactionTimers.clear();
+    const askJobs: Array<Promise<unknown>> = [];
     for (const ask of this.pendingAsks.values()) {
       if (ask.timer) clearTimeout(ask.timer);
       if (!ask.settled) {
         ask.settled = true;
-        ask.resolve("Плагин остановлен — ответ на вопрос не получен.");
+        const summary = "Плагин остановлен — ответ на вопрос не получен.";
+        ask.resolve(summary);
+        if (ask.messageId > 0) askJobs.push(this.editAskFinal(ask, summary).catch(() => undefined));
       }
     }
     this.pendingAsks.clear();
@@ -309,12 +366,27 @@ export class TgAgent {
     // Best-effort cleanup before hot reload: clear in-flight/queued status reactions and remove
     // system cards that cannot survive a reload (their in-memory routing maps are lost).
     await this.cleanupOnStop();
+    if (askJobs.length > 0) {
+      let askTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(askJobs),
+        new Promise<void>((resolve) => {
+          askTimer = setTimeout(resolve, 1000);
+          askTimer.unref?.();
+        }),
+      ]).catch(() => undefined);
+      if (askTimer) clearTimeout(askTimer);
+    }
     this.turns.clear();
     this.queues.clear();
     this.permissionCards.clear();
     this.permByRequest.clear();
     this.forms.clear();
     this.currentReaction.clear();
+    this.agentReactionKeys.clear();
+    this.pollMeta.clear();
+    this.stickerSets.clear();
+    this.stickerPreviewCache.clear();
     // Release the poller lease immediately so a reloaded instance takes over without waiting for TTL.
     if (this.leaseHeld) {
       this.leaseHeld = false;
@@ -423,6 +495,10 @@ export class TgAgent {
 
     if (old) {
       old.chatId = newChatId;
+      if (old.bootstrap) {
+        delete old.bootstrap;
+        old.kind = "supergroup";
+      }
       if (old.kind === "group") old.kind = "supergroup";
       if (!old.title && opts.title) old.title = opts.title;
       if (existing) {
@@ -722,6 +798,10 @@ export class TgAgent {
     if (u.my_chat_member) {
       const m = u.my_chat_member;
       const st = m.new_chat_member?.status;
+      const entry = this.access[String(m.chat?.id)];
+      if (entry?.bootstrap) {
+        await this.syncAccessFromChat(entry, { chatType: m.chat?.type, title: m.chat?.title });
+      }
       if ((st === "member" || st === "administrator") && !this.isApproved(m.chat?.id)) {
         await this.requestAccess(m.chat);
       }
@@ -738,6 +818,7 @@ export class TgAgent {
     if (!r) return;
     const entry = this.access[String(r.chatId)];
     if (!entry) return; // unapproved chat: ignore
+    await this.syncAccessFromChat(entry, { chatType: r.chatType, title: r.chatTitle });
     entry.lastUsed = Date.now();
     const summary = [
       r.added.length ? `+${r.added.join(" ")}` : "",
@@ -759,6 +840,36 @@ export class TgAgent {
 
   private approvedChats(): Access[] {
     return Object.values(this.access).sort((a, b) => b.lastUsed - a.lastUsed);
+  }
+
+  /**
+   * Confirm a bootstrap entry (or fill missing metadata) from a real Telegram chat update.
+   * Bootstrap entries are never treated as confirmed private chats until this runs.
+   */
+  private async syncAccessFromChat(
+    entry: Access,
+    info: { chatType?: string; title?: string; fromName?: string },
+  ): Promise<void> {
+    let changed = false;
+    const kind = info.chatType ? chatKind(info.chatType) : entry.kind;
+    const title = info.title ?? (kind === "private" ? info.fromName : undefined);
+    if (entry.bootstrap) {
+      delete entry.bootstrap;
+      if (entry.kind !== kind) entry.kind = kind;
+      if (title && title.trim()) entry.title = title.trim();
+      else if (entry.title === "bootstrap") delete entry.title;
+      changed = true;
+    } else {
+      if (entry.kind !== kind) {
+        entry.kind = kind;
+        changed = true;
+      }
+      if (!entry.title && title && title.trim()) {
+        entry.title = title.trim();
+        changed = true;
+      }
+    }
+    if (changed) await this.saveAccess();
   }
 
   /** Passive poll answers (voter_chat/user + option ids) are archived if the poll was seen in an approved chat. */
@@ -785,6 +896,11 @@ export class TgAgent {
     if (!m) return;
     const entry = this.access[String(m.chatId)];
     if (!entry) return;
+    await this.syncAccessFromChat(entry, {
+      chatType: m.chatType,
+      title: m.chatTitle,
+      fromName: m.fromName,
+    });
     entry.lastUsed = Date.now();
     const text = (m.text || m.eventText || (m.media ? `[${m.media}]` : "")).trim();
     if (!text) return;
@@ -826,6 +942,31 @@ export class TgAgent {
     await this.trigger(origin, `[сообщение отредактировано] ${text}`);
   }
 
+  private archiveInbound(m: InboundMessage, mediaPath?: string): void {
+    if (!(m.text || m.media || m.eventText)) return;
+    this.archive.append({
+      chatId: m.chatId,
+      messageId: m.messageId,
+      ts: m.dateMs || Date.now(),
+      direction: "in",
+      userId: m.fromId,
+      userName: m.fromName,
+      text: m.text || m.eventText || undefined,
+      media: m.media,
+      ...(mediaPath ? { mediaPath } : {}),
+      ...(m.event ? { event: m.event } : {}),
+      ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
+      replyTo: m.replyTo,
+      threadId: m.threadId,
+    });
+  }
+
+  private recordPollMeta(m: InboundMessage): void {
+    if (m.event === "poll" && m.pollId) {
+      lruSet(this.pollMeta, m.pollId, { chatId: m.chatId, messageId: m.messageId }, POLL_META_MAX);
+    }
+  }
+
   private async handleMessage(raw: any): Promise<void> {
     const m = parseTgMessage(raw);
     if (!m) return;
@@ -858,32 +999,25 @@ export class TgAgent {
     }
 
     const entry = this.access[String(m.chatId)];
+    await this.syncAccessFromChat(entry, {
+      chatType: m.chatType,
+      title: m.chatTitle,
+      fromName: m.fromName,
+    });
     entry.lastUsed = Date.now();
-    if (m.text || m.media || m.eventText) {
-      this.archive.append({
-        chatId: m.chatId,
-        messageId: m.messageId,
-        ts: m.dateMs || Date.now(),
-        direction: "in",
-        userId: m.fromId,
-        userName: m.fromName,
-        text: m.text || m.eventText || undefined,
-        media: m.media,
-        ...(m.event ? { event: m.event } : {}),
-        ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
-        replyTo: m.replyTo,
-        threadId: m.threadId,
-      });
-    }
-    if (m.event === "poll" && m.pollId) {
-      this.pollMeta.set(m.pollId, { chatId: m.chatId, messageId: m.messageId });
-    }
-
+    const text = (m.text || m.eventText || "").trim();
+    const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
     const fresh = m.dateMs >= this.startedAt - this.cfg.startupGraceMs;
-    if (!fresh) return; // backlog: archived, not triggered
+    if (!fresh) {
+      // Backlog: archived without downloading media, not triggered.
+      this.archiveInbound(m);
+      this.recordPollMeta(m);
+      return;
+    }
 
     // Album / media group: Telegram delivers each attachment as a separate message with the
     // same media_group_id. Buffer them briefly and trigger the agent ONCE with all files.
+    // Inbound records (with downloaded mediaPath) are written when the group flushes.
     if (m.mediaGroupId) {
       const key = `${m.chatId}:${m.mediaGroupId}`;
       const existing = this.mediaGroups.get(key);
@@ -895,9 +1029,12 @@ export class TgAgent {
       return;
     }
 
-    const text = (m.text || m.eventText || "").trim();
-    const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
-    if (["/start", "/help", "/chats", "/pending", "/new", "/sessions", "/resume"].includes(command)) {
+    const isBuiltinCommand = ["/start", "/help", "/chats", "/pending", "/new", "/sessions", "/resume"].includes(command);
+    if (!m.media || isBuiltinCommand) {
+      this.archiveInbound(m);
+      this.recordPollMeta(m);
+    }
+    if (isBuiltinCommand) {
       await this.flushMessageDebounceForChat(m.chatId);
     }
 
@@ -933,13 +1070,24 @@ export class TgAgent {
 
     if (this.forms.size > 0 && text && !m.event) {
       const consumed = await this.consumeFormAnswer(m.chatId, text);
-      if (consumed) return;
+      if (consumed) {
+        if (m.media) {
+          let mediaPath: string | undefined;
+          if (m.mediaFileId && DOWNLOADABLE_MEDIA.has(m.media)) {
+            const res = await this.fetchInboundMedia(m);
+            if (!("skipped" in res)) mediaPath = res.path;
+          }
+          this.archiveInbound(m, mediaPath);
+        }
+        return;
+      }
     }
 
     if (!text && !m.media && !m.eventText) return;
 
     // Debounce consecutive plain messages in the same chat (not media groups, not commands/form
     // answers): collect for messageDebounceMs and trigger the agent once with combined text.
+    // Media messages are archived when flushed (after download, so mediaPath is in the first record).
     if (this.cfg.messageDebounceMs > 0 && !m.mediaGroupId) {
       const key = String(m.chatId);
       const existing = this.messageDebounce.get(key);
@@ -954,20 +1102,28 @@ export class TgAgent {
     let files: FileRef[] = [];
     const mediaNotes: string[] = [];
     if (m.media) {
+      let mediaPath: string | undefined;
       if (m.mediaFileId && DOWNLOADABLE_MEDIA.has(m.media)) {
         const res = await this.fetchInboundMedia(m);
         if ("skipped" in res) {
           mediaNotes.push(
             `[вложение ${m.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(m)}]`,
           );
-        } else if (m.media === "photo" || m.media === "document") {
-          files.push(res.file);
         } else {
-          mediaNotes.push(this.describeMediaAttachment(m, res));
+          mediaPath = res.path;
+          if (m.media === "photo" || m.media === "document") {
+            files.push(res.file);
+          } else {
+            mediaNotes.push(this.describeMediaAttachment(m, res));
+          }
         }
-      } else if (!text) {
-        await this.sendText(m.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
-        return;
+        this.archiveInbound(m, mediaPath);
+      } else {
+        this.archiveInbound(m, mediaPath);
+        if (!text) {
+          await this.sendText(m.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
+          return;
+        }
       }
     }
     if (!text && files.length === 0 && mediaNotes.length === 0) return;
@@ -1019,7 +1175,7 @@ export class TgAgent {
       this.warn(`reaction "${emoji || "clear"}" was not applied on ${key}`);
       return false;
     }
-    this.currentReaction.set(key, emoji);
+    lruSet(this.currentReaction, key, emoji, CURRENT_REACTION_MAX);
     if (emoji && clearAfterMs && clearAfterMs > 0) {
       const token = ++this.reactionToken;
       const timer = setTimeout(() => void this.clearPassReaction(effectiveChatId, messageId, token), clearAfterMs);
@@ -1037,7 +1193,7 @@ export class TgAgent {
     if (this.agentReactionKeys.has(key)) return;
     if (this.currentReaction.get(key) !== this.cfg.passReactionEmoji) return;
     const cleared = await this.withChatMigration(chatId, (id) => this.api.setReaction(id, messageId, ""));
-    if (cleared.result) this.currentReaction.set(key, "");
+    if (cleared.result) lruSet(this.currentReaction, key, "", CURRENT_REACTION_MAX);
     else this.warn(`failed to clear pass reaction on ${key}`);
   }
 
@@ -1083,16 +1239,22 @@ export class TgAgent {
     const files: FileRef[] = [];
     const mediaNotes: string[] = [];
     for (const mm of msgs) {
-      if (mm.media && mm.mediaFileId && DOWNLOADABLE_MEDIA.has(mm.media)) {
+      if (!mm.media) continue;
+      let mediaPath: string | undefined;
+      if (mm.mediaFileId && DOWNLOADABLE_MEDIA.has(mm.media)) {
         const res = await this.fetchInboundMedia(mm);
         if ("skipped" in res) {
           mediaNotes.push(`[вложение ${mm.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(mm)}]`);
-        } else if (mm.media === "photo" || mm.media === "document") {
-          files.push(res.file);
         } else {
-          mediaNotes.push(this.describeMediaAttachment(mm, res));
+          mediaPath = res.path;
+          if (mm.media === "photo" || mm.media === "document") {
+            files.push(res.file);
+          } else {
+            mediaNotes.push(this.describeMediaAttachment(mm, res));
+          }
         }
       }
+      this.archiveInbound(mm, mediaPath);
     }
     const texts = msgs.map((mm) => (mm.text || mm.eventText || "").trim()).filter(Boolean);
     const mediaMsgs = msgs.filter((mm) => mm.media);
@@ -1172,17 +1334,23 @@ export class TgAgent {
     const files: FileRef[] = [];
     const mediaNotes: string[] = [];
     for (const mm of msgs) {
-      if (!mm.media || !mm.mediaFileId || !DOWNLOADABLE_MEDIA.has(mm.media)) continue;
-      const res = await this.fetchInboundMedia(mm);
-      if ("skipped" in res) {
-        mediaNotes.push(
-          `[вложение ${mm.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(mm)}]`,
-        );
-      } else if (mm.media === "photo" || mm.media === "document") {
-        files.push(res.file);
-      } else {
-        mediaNotes.push(this.describeMediaAttachment(mm, res));
+      let mediaPath: string | undefined;
+      if (mm.media && mm.mediaFileId && DOWNLOADABLE_MEDIA.has(mm.media)) {
+        const res = await this.fetchInboundMedia(mm);
+        if ("skipped" in res) {
+          mediaNotes.push(
+            `[вложение ${mm.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(mm)}]`,
+          );
+        } else {
+          mediaPath = res.path;
+          if (mm.media === "photo" || mm.media === "document") {
+            files.push(res.file);
+          } else {
+            mediaNotes.push(this.describeMediaAttachment(mm, res));
+          }
+        }
       }
+      this.archiveInbound(mm, mediaPath);
     }
     const captions = msgs.map((x) => x.text.trim()).filter(Boolean);
     const text = captions.join("\n");
@@ -1237,15 +1405,7 @@ export class TgAgent {
       const safeName = `${m.chatId}_${m.messageId}_${rawName}`.replace(/[^\w.\-@]+/g, "_");
       const path = join(dir, safeName);
       writeFileSync(path, bytes);
-      this.archive.append({
-        chatId: m.chatId,
-        messageId: m.messageId,
-        ts: m.dateMs || Date.now(),
-        direction: "in",
-        media: m.media,
-        mediaPath: path,
-      });
-      return { file: { uri: `file://${path}`, name: rawName }, path, size: bytes.length };
+      return { file: { uri: pathToFileURL(path).href, name: rawName }, path, size: bytes.length };
     } catch (e) {
       this.warn("media download failed:", describeError(e));
       return { skipped: `ошибка скачивания: ${describeError(e)}` };
@@ -1360,7 +1520,8 @@ export class TgAgent {
         await this.saveAccess();
         await this.savePending();
         // Whoever approves from their private chat becomes the stored owner chat.
-        if (this.access[String(chatId)]?.kind === "private") await this.setOwnerChat(chatId);
+        const approver = this.access[String(chatId)];
+        if (approver?.kind === "private" && !approver.bootstrap) await this.setOwnerChat(chatId);
         for (const c of cards) {
           await this.api.editMessageText(c.chatId, c.messageId, `${this.accessCardText(req)}\n✅ Одобрено`).catch(() => undefined);
         }
@@ -1389,6 +1550,7 @@ export class TgAgent {
       }
       if (card.settled) {
         await this.deleteCards(card.cards);
+        this.forgetPermissionCard(token);
         return void (await answer("Устарело."));
       }
       if (choice !== "once" && choice !== "always" && choice !== "reject") return void (await answer("Неизвестное действие."));
@@ -1399,6 +1561,7 @@ export class TgAgent {
         await answer("Готово");
         // Remove every copy of the card instead of leaving a "resolved" bubble behind.
         await this.deleteCards(card.cards);
+        this.forgetPermissionCard(token);
       } catch (e) {
         await answer(`Ошибка: ${describeError(e)}`);
       }
@@ -1447,6 +1610,16 @@ export class TgAgent {
     }
   }
 
+  private async editAskFinal(ask: PendingAsk, summary: string): Promise<void> {
+    if (ask.messageId <= 0) return;
+    const finalText = markdownToHtml(`${ask.text}\n\n${summary}`);
+    try {
+      await this.api.editMessageText(ask.chatId, ask.messageId, finalText, [], "HTML");
+    } catch {
+      await this.api.editMessageText(ask.chatId, ask.messageId, `${ask.text}\n\n${summary}`, []).catch(() => undefined);
+    }
+  }
+
   private async finishAsk(
     ask: PendingAsk,
     summary: string,
@@ -1457,12 +1630,7 @@ export class TgAgent {
     ask.settled = true;
     if (ask.timer) clearTimeout(ask.timer);
     this.pendingAsks.delete(ask.token);
-    const finalText = markdownToHtml(`${ask.text}\n\n${summary}`);
-    try {
-      await this.api.editMessageText(ask.chatId, ask.messageId, finalText, [], "HTML");
-    } catch {
-      await this.api.editMessageText(ask.chatId, ask.messageId, `${ask.text}\n\n${summary}`, []).catch(() => undefined);
-    }
+    await this.editAskFinal(ask, summary);
     this.archive.append({
       chatId: ask.chatId,
       messageId: ask.messageId,
@@ -1532,7 +1700,41 @@ export class TgAgent {
     );
   }
 
-  private async newSession(by?: string): Promise<void> {
+  private withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.sessionLock.then(fn, fn);
+    this.sessionLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** Clear working/queued status reactions for a session's active turn and queued messages. */
+  private async clearSessionStatus(sessionID: string): Promise<void> {
+    const clearOne = async (chatId: number, messageId: number) => {
+      if (this.agentReactionKeys.has(`${chatId}:${messageId}`)) return;
+      try {
+        await this.applyReaction(chatId, messageId, "");
+      } catch {
+        // best effort
+      }
+    };
+    const turn = this.turns.get(sessionID);
+    if (turn) {
+      this.stopTyping(turn);
+      for (const r of turn.reactionMessages) await clearOne(r.chatId, r.messageId);
+    }
+    const queue = this.queues.get(sessionID);
+    if (queue) {
+      for (const item of queue) await clearOne(item.origin.chatId, item.origin.messageId);
+    }
+  }
+
+  private newSession(by?: string): Promise<void> {
+    return this.withSessionLock(() => this.newSessionLocked(by));
+  }
+
+  private async newSessionLocked(by?: string): Promise<void> {
     const old = this.sessionID;
     if (old) {
       const oldInfo = await this.ctx.session.get({ sessionID: old }).catch(() => undefined);
@@ -1540,8 +1742,7 @@ export class TgAgent {
         createdAt: oldInfo?.time?.created,
         title: oldInfo?.title,
       });
-      const oldTurn = this.turns.get(old);
-      if (oldTurn) this.stopTyping(oldTurn);
+      await this.clearSessionStatus(old);
       try {
         await this.ctx.session.interrupt({ sessionID: old });
       } catch {
@@ -1552,6 +1753,9 @@ export class TgAgent {
     }
     try {
       const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
+      if (!created || typeof created.id !== "string" || !created.id) {
+        throw new Error("session.create returned no session id");
+      }
       await this.switchAgent(created.id);
       await this.saveSession(created.id, {
         createdAt: created.time?.created,
@@ -1574,7 +1778,11 @@ export class TgAgent {
   }
 
   /** `/resume [ses_id|prefix]` — switch this.sessionID back to an existing OpenCode session. */
-  private async resumeSession(rawArg: string, chatId: number, by?: string): Promise<void> {
+  private resumeSession(rawArg: string, chatId: number, by?: string): Promise<void> {
+    return this.withSessionLock(() => this.resumeSessionLocked(rawArg, chatId, by));
+  }
+
+  private async resumeSessionLocked(rawArg: string, chatId: number, by?: string): Promise<void> {
     await this.loadSessionHistory();
     const arg = rawArg.trim().replace(/^`+|`+$/g, "").trim();
     const live = await this.fetchOpenCodeSessions().catch(() => []);
@@ -1636,8 +1844,7 @@ export class TgAgent {
     if (old) {
       const oldInfo = await this.ctx.session.get({ sessionID: old }).catch(() => undefined);
       await this.rememberSession(old, { createdAt: oldInfo?.time?.created, title: oldInfo?.title });
-      const oldTurn = this.turns.get(old);
-      if (oldTurn) this.stopTyping(oldTurn);
+      await this.clearSessionStatus(old);
       try {
         await this.ctx.session.interrupt({ sessionID: old });
       } catch {
@@ -1675,18 +1882,26 @@ export class TgAgent {
       }
     }
     const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
+    if (!created || typeof created.id !== "string" || !created.id) {
+      throw new Error("session.create returned no session id");
+    }
     await this.switchAgent(created.id);
     await this.saveSession(created.id, {
       createdAt: created.time?.created,
       title: created.title ?? this.cfg.sessionTitle,
       label: "создана",
     });
+    if (this.sessionID !== created.id) throw new Error("session id was not saved");
     return created.id;
   }
 
   // -------------------------------------------------------------- triggers
 
-  private async trigger(origin: Origin, text: string, files?: FileRef[]): Promise<void> {
+  private trigger(origin: Origin, text: string, files?: FileRef[]): Promise<void> {
+    return this.withSessionLock(() => this.triggerLocked(origin, text, files));
+  }
+
+  private async triggerLocked(origin: Origin, text: string, files?: FileRef[]): Promise<void> {
     let sessionID: string;
     try {
       sessionID = await this.ensureSession();
@@ -1834,7 +2049,7 @@ export class TgAgent {
   // ------------------------------------------------------------ permissions
 
   private privateChats(): Access[] {
-    return this.approvedChats().filter((c) => c.kind === "private");
+    return this.approvedChats().filter((c) => c.kind === "private" && !c.bootstrap);
   }
 
   /** The single owner private chat that receives personal system cards. */
@@ -1882,12 +2097,48 @@ export class TgAgent {
     }
   }
 
+  /** Remove in-memory routing maps/timer for a permission card (settled, expired, replied or evicted). */
+  private forgetPermissionCard(token: string): void {
+    this.clearPermissionTimer(token);
+    const card = this.permissionCards.get(token);
+    if (card && this.permByRequest.get(card.requestID) === token) this.permByRequest.delete(card.requestID);
+    this.permissionCards.delete(token);
+  }
+
+  /** Drop settled/expired cards and evict the oldest unresolved cards when the cap is exceeded. */
+  private prunePermissionCards(): void {
+    const ttl = this.cfg.permissionCardTtlMs;
+    const now = Date.now();
+    for (const [token, card] of [...this.permissionCards.entries()]) {
+      if (card.settled) {
+        this.forgetPermissionCard(token);
+        continue;
+      }
+      if (ttl > 0 && now - card.createdAt >= ttl) {
+        card.settled = true;
+        this.forgetPermissionCard(token);
+        void this.deleteCards(card.cards);
+      }
+    }
+    while (this.permissionCards.size >= PERMISSION_CARD_MAX) {
+      const oldest = [...this.permissionCards.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
+      if (!oldest) break;
+      const [token, card] = oldest;
+      card.settled = true;
+      this.forgetPermissionCard(token);
+      void this.deleteCards(card.cards);
+    }
+  }
+
   private async expirePermissionCard(token: string): Promise<void> {
     this.permissionTimers.delete(token);
     const card = this.permissionCards.get(token);
-    if (!card || card.settled) return;
-    card.settled = true;
-    await this.deleteCards(card.cards);
+    if (!card) return;
+    if (!card.settled) {
+      card.settled = true;
+      await this.deleteCards(card.cards);
+    }
+    this.forgetPermissionCard(token);
   }
 
   private async permissionText(card: PermissionCard, suffix?: string): Promise<string> {
@@ -1907,7 +2158,7 @@ export class TgAgent {
       this.warn("permission.asked without request/session id:", Object.keys(d ?? {}).join(","));
       return;
     }
-    if (this.permissionCards.size > 50) return;
+    this.prunePermissionCards();
     const action = String(d.action ?? d.permission?.action ?? "action");
     const resources: string[] = Array.isArray(d.resources)
       ? d.resources.map(String)
@@ -1942,6 +2193,7 @@ export class TgAgent {
         // ignore
       }
     }
+    if (!card.settled && !this.permissionCards.has(token)) return;
     if (!card.settled && this.cfg.permissionCardTtlMs > 0) {
       const timer = setTimeout(() => void this.expirePermissionCard(token), this.cfg.permissionCardTtlMs);
       timer.unref?.();
@@ -1954,11 +2206,15 @@ export class TgAgent {
     const token = this.permByRequest.get(requestID);
     if (!token) return;
     const card = this.permissionCards.get(token);
-    if (!card) return;
+    if (!card) {
+      this.permByRequest.delete(requestID);
+      return;
+    }
     this.clearPermissionTimer(token);
     card.settled = true;
     // Answered from TUI/another side (or already settled): remove every copy of the card.
     await this.deleteCards(card.cards);
+    this.forgetPermissionCard(token);
   }
 
   // ------------------------------------------------------------------ forms
@@ -1989,17 +2245,23 @@ export class TgAgent {
     const text = `❓ ${title}${desc}${fieldLines ? "\n\n" + fieldLines : ""}\n\n${hint}`;
     const cards: CardRef[] = [];
     // Form cards go only to the owner private chat, like permission cards.
-    for (const target of this.ownerTargets()) {
-      try {
-        const sent = await this.api.sendMessage(target.chatId, text);
-        cards.push({ chatId: target.chatId, messageId: sent.message_id });
-      } catch {
-        // ignore
-      }
+    const owner = this.ownerChat();
+    if (!owner) return;
+    const previous = this.forms.get(formID);
+    if (previous) {
+      this.forms.delete(formID);
+      await this.deleteCards(previous.cards);
+    }
+    try {
+      const sent = await this.api.sendMessage(owner.chatId, text);
+      cards.push({ chatId: owner.chatId, messageId: sent.message_id });
+    } catch {
+      // ignore
     }
     this.forms.set(formID, {
       formID,
       sessionID,
+      chatId: owner.chatId,
       title,
       fields,
       cards,
@@ -2009,7 +2271,9 @@ export class TgAgent {
   }
 
   private async consumeFormAnswer(chatId: number, text: string): Promise<boolean> {
-    const form = this.forms.values().next().value as PendingForm | undefined;
+    const form = [...this.forms.values()]
+      .filter((f) => f.chatId === chatId)
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
     if (!form) return false;
     const parsed = parseFormAnswer(form.fields, text);
     if (!parsed.ok) {
@@ -2144,9 +2408,14 @@ export class TgAgent {
       if (last) return [last];
       throw new Error("Нет активного хода и нет одобренных чатов.");
     }
-    const hits = this.approvedChats().filter(
-      (c) => c.alias.toLowerCase() === lower || String(c.chatId) === to || (c.title ?? "").toLowerCase() === lower,
-    );
+    const idHits = this.approvedChats().filter((c) => String(c.chatId) === to);
+    if (idHits.length === 1) return idHits;
+    const hits = this.approvedChats().filter((c) => c.alias.toLowerCase() === lower);
+    if (hits.length > 1) {
+      throw new Error(
+        `Неоднозначный алиас "${to}": подходят чаты ${hits.map((c) => c.chatId).join(", ")}. Используйте chat_id.`,
+      );
+    }
     if (hits.length === 0) {
       const known = this.approvedChats().map((c) => c.alias).join(", ") || "нет";
       throw new Error(`Чат "${to}" не найден среди одобренных. Доступные: ${known}`);
@@ -2349,15 +2618,16 @@ export class TgAgent {
     if (paths.length > 1) {
       // Outbound album (sendMediaGroup): 2-10 photo/video/document items, caption on the first.
       const items = paths.map((p) => {
-        const bytes = readFileSync(p);
-        if (bytes.length > 50 * 1024 * 1024) throw new Error(`file too large: ${p}`);
+        const st = statSync(p);
+        if (st.size > 50 * 1024 * 1024) throw new Error(`file too large: ${p}`);
         const filename = basename(p);
         const kind: "photo" | "video" | "document" =
-          /\.(png|jpe?g|webp)$/i.test(filename) && bytes.length <= 10 * 1024 * 1024
+          /\.(png|jpe?g|webp)$/i.test(filename) && st.size <= 10 * 1024 * 1024
             ? "photo"
             : /\.(mp4|mov|webm|mkv)$/i.test(filename)
               ? "video"
               : "document";
+        const bytes = readFileSync(p);
         return { kind, filename, bytes: new Uint8Array(bytes), path: p };
       });
       for (const t of targets) {
@@ -2394,11 +2664,12 @@ export class TgAgent {
     }
 
     const path = paths[0];
-    const bytes = readFileSync(path);
-    if (bytes.length > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
+    const st = statSync(path);
+    if (st.size > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
     const name = basename(path);
     const isSticker = input?.sticker === true || STICKER_EXT_RE.test(name);
-    const isPhoto = !isSticker && /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
+    const isPhoto = !isSticker && /\.(png|jpe?g|webp)$/i.test(name) && st.size <= 10 * 1024 * 1024;
+    const bytes = readFileSync(path);
     const isVoice = !isSticker && (input?.voice === true || /\.(ogg|opus)$/i.test(name));
     for (const t of targets) {
       try {
@@ -2443,8 +2714,8 @@ export class TgAgent {
       stickers: res.stickers,
       fetchedAt: Date.now(),
     };
-    this.stickerSets.set(name, pack);
-    this.stickerSets.set(pack.name, pack);
+    lruSet(this.stickerSets, name, pack, STICKER_SETS_MAX);
+    lruSet(this.stickerSets, pack.name, pack, STICKER_SETS_MAX);
     return pack;
   }
 
@@ -2503,7 +2774,7 @@ export class TgAgent {
         else if (await this.extractVideoFrame(path, candidate)) framePath = candidate;
       }
       const rec = { path, ext, framePath, kind };
-      if (fileId) this.stickerPreviewCache.set(fileId, rec);
+      if (fileId) lruSet(this.stickerPreviewCache, fileId, rec, STICKER_PREVIEW_CACHE_MAX);
       return rec;
     } catch (e) {
       return { ext, kind, error: describeError(e) };
@@ -2847,7 +3118,7 @@ export class TgAgent {
       );
     }
     key = `${target.chatId}:${messageId}`;
-    if (emoji) this.agentReactionKeys.add(key);
+    if (emoji) lruAdd(this.agentReactionKeys, key, AGENT_REACTION_KEYS_MAX);
     else this.agentReactionKeys.delete(key);
     const added = emoji && emoji !== prev ? [emoji] : [];
     const removed = prev && prev !== emoji ? [prev] : [];
@@ -3014,6 +3285,7 @@ export class TgAgent {
     if (options.length === 0) throw new Error("options must contain at least one option");
     if (options.length > 20) throw new Error("options supports at most 20 options");
     if (options.some((o) => !o)) throw new Error("options must not contain empty values");
+    if (this.stopped) throw new Error("Плагин остановлен — вопрос не отправлен.");
     const multiple = input?.multiple === true;
     const target = this.resolveTargets(input?.to ?? input?.chat ?? "origin")[0];
     const threadId = this.threadFor(target, input?.thread);
@@ -3036,6 +3308,11 @@ export class TgAgent {
       settled: false,
       resolve: () => undefined,
     };
+    const resultPromise = new Promise<string>((resolve) => {
+      ask.resolve = resolve;
+    });
+    // Store the pending ask before sending so stop() can settle it even while the send is in flight.
+    this.pendingAsks.set(token, ask);
     const keyboard = this.askKeyboard(ask);
     let sentRes;
     try {
@@ -3047,10 +3324,22 @@ export class TgAgent {
         }),
       );
     } catch (e) {
-      if (telegramMigrationTarget(e) || !(e instanceof TelegramError)) throw e;
-      sentRes = await this.withChatMigration(target.chatId, (id) =>
-        this.api.sendMessage(id, rawText, { keyboard, threadId }),
-      );
+      if (telegramMigrationTarget(e) || !(e instanceof TelegramError)) {
+        ask.settled = true;
+        this.pendingAsks.delete(token);
+        ask.resolve("Плагин остановлен — вопрос не отправлен.");
+        throw e;
+      }
+      try {
+        sentRes = await this.withChatMigration(target.chatId, (id) =>
+          this.api.sendMessage(id, rawText, { keyboard, threadId }),
+        );
+      } catch (e2) {
+        ask.settled = true;
+        this.pendingAsks.delete(token);
+        ask.resolve("Плагин остановлен — вопрос не отправлен.");
+        throw e2;
+      }
     }
     target.chatId = sentRes.chatId;
     ask.chatId = sentRes.chatId;
@@ -3059,15 +3348,21 @@ export class TgAgent {
     const turn = this.activeTurn();
     if (turn) turn.explicit = true;
 
-    const result = await new Promise<string>((resolve) => {
-      ask.resolve = resolve;
-      this.pendingAsks.set(token, ask);
-      ask.timer = setTimeout(() => {
-        const timeoutSummary = `Пользователь не ответил (таймаут ${timeoutSec} с).`;
-        void this.finishAsk(ask, timeoutSummary, "timeout");
-      }, timeoutMs);
-    });
-    return result;
+    if (this.stopped || ask.settled) {
+      const summary = "Плагин остановлен — ответ на вопрос не получен.";
+      if (!ask.settled) {
+        ask.settled = true;
+        this.pendingAsks.delete(token);
+        ask.resolve(summary);
+      }
+      await this.editAskFinal(ask, summary).catch(() => undefined);
+      return resultPromise;
+    }
+    ask.timer = setTimeout(() => {
+      const timeoutSummary = `Пользователь не ответил (таймаут ${timeoutSec} с).`;
+      void this.finishAsk(ask, timeoutSummary, "timeout");
+    }, timeoutMs);
+    return resultPromise;
   }
 
   toolPass(): string {
@@ -3176,13 +3471,13 @@ export class TgAgent {
     const after = parseWindow(input?.after, 3);
     const win = this.archive.window({ chatId: target.chatId, messageId, before, after });
     if (!win.target) throw new Error(`Сообщение #${messageId} не найдено в архиве чата ${target.alias}.`);
-    const lines: string[] = [];
+    const lines: string[] = [`Контекст ${target.alias} (chat_id ${target.chatId}) вокруг #${messageId}:`];
     for (const m of win.before) lines.push(formatHistoryLine(m));
     lines.push(formatHistoryLine(win.target));
     const quote = (win.target.text ?? (win.target.media ? `[${win.target.media}]` : "[empty]")).trim();
     lines.push(`> ${quote.replace(/\n/g, "\n> ")}`);
     for (const m of win.after) lines.push(formatHistoryLine(m));
-    return `Контекст ${target.alias} (chat_id ${target.chatId}) вокруг #${messageId}:\n${lines.join("\n")}`;
+    return joinLinesTruncated(lines, 4000);
   }
 
   async toolSearch(input: {

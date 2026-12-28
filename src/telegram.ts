@@ -13,6 +13,14 @@ export interface TgResponse<T = any> {
   parameters?: { retry_after?: number; migrate_to_chat_id?: number };
 }
 
+/** Redact a Telegram bot token (and token-like strings) from error/log text. */
+export function redactToken(text: string, token?: string): string {
+  let out = String(text ?? "");
+  if (token) out = out.split(token).join("***");
+  out = out.replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, "***");
+  return out;
+}
+
 /** Return the new supergroup chat id when an error is a group->supergroup migration error. */
 export function telegramMigrationTarget(e: unknown): number | undefined {
   if (!(e instanceof TelegramError)) return undefined;
@@ -170,7 +178,8 @@ interface Bucket {
 /** Simple token-bucket pacer (capacity 1 per bucket: strict spacing, no bursts). */
 export class TelegramPacer {
   private readonly buckets = new Map<string, Bucket>();
-  private queue: Promise<void> = Promise.resolve();
+  private readonly chatQueues = new Map<string, Promise<void>>();
+  private globalQueue: Promise<void> = Promise.resolve();
   private readonly enabled: boolean;
   private readonly globalRate: number;
   private readonly chatRate: number;
@@ -209,39 +218,86 @@ export class TelegramPacer {
     return b;
   }
 
-  /** Wait until global + per-chat (+ per-group for negative chat ids) buckets have a token, then consume. */
-  acquire(chatId: number | undefined, signal?: AbortSignal): Promise<void> {
-    if (!this.enabled) return Promise.resolve();
-    const task = this.queue.then(async () => {
-      const targets: Array<[string, number]> = [["global", this.globalRate]];
-      if (chatId !== undefined) {
-        targets.push([`chat:${chatId}`, this.chatRate]);
-        if (chatId < 0) targets.push([`group:${chatId}`, this.groupRate]);
+  private tryConsume(targets: Array<[string, number]>): boolean {
+    const now = this.now();
+    let waitMs = 0;
+    for (const [key, rate] of targets) {
+      const b = this.bucket(key, rate, now);
+      if (b.tokens < 1) waitMs = Math.max(waitMs, (1 - b.tokens) / b.ratePerMs);
+    }
+    if (waitMs > 0.5) return false;
+    const t = this.now();
+    for (const [key, rate] of targets) {
+      const b = this.bucket(key, rate, t);
+      b.tokens = Math.max(0, b.tokens - 1);
+    }
+    return true;
+  }
+
+  private async waitTargets(targets: Array<[string, number]>, signal?: AbortSignal): Promise<void> {
+    while (!this.tryConsume(targets)) {
+      const now = this.now();
+      let waitMs = 0;
+      for (const [key, rate] of targets) {
+        const b = this.bucket(key, rate, now);
+        if (b.tokens < 1) waitMs = Math.max(waitMs, (1 - b.tokens) / b.ratePerMs);
       }
-      while (true) {
-        const now = this.now();
-        let waitMs = 0;
-        for (const [key, rate] of targets) {
-          const b = this.bucket(key, rate, now);
-          if (b.tokens < 1) waitMs = Math.max(waitMs, (1 - b.tokens) / b.ratePerMs);
-        }
-        if (waitMs <= 0.5) {
-          const t = this.now();
-          for (const [key, rate] of targets) {
-            const b = this.bucket(key, rate, t);
-            b.tokens = Math.max(0, b.tokens - 1);
-          }
-          return;
-        }
-        await this.sleep(Math.ceil(waitMs), signal);
-      }
+      await this.sleep(Math.max(1, Math.ceil(waitMs)), signal);
+    }
+  }
+
+  private trackChat(key: string, task: Promise<void>): Promise<void> {
+    const tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chatQueues.set(key, tail);
+    tail.then(() => {
+      if (this.chatQueues.get(key) === tail) this.chatQueues.delete(key);
     });
-    this.queue = task.then(
+    return task;
+  }
+
+  private enqueueChat(key: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.chatQueues.get(key) ?? Promise.resolve();
+    const task = prev.then(fn, fn);
+    return this.trackChat(key, task);
+  }
+
+  private enqueueGlobal(fn: () => Promise<void>): Promise<void> {
+    const prev = this.globalQueue;
+    const task = prev.then(fn, fn);
+    this.globalQueue = task.then(
       () => undefined,
       () => undefined,
     );
     return task;
   }
+
+  /**
+   * Wait until global + per-chat (+ per-group for negative chat ids) buckets have a token, then consume.
+   * Chat waits are serialized per chat only; the shared global queue handles just global pacing, so a
+   * chat waiting ~1s does not block unrelated chats.
+   */
+  acquire(chatId: number | undefined, signal?: AbortSignal): Promise<void> {
+    if (!this.enabled) return Promise.resolve();
+    const globalTarget: Array<[string, number]> = [["global", this.globalRate]];
+    if (chatId === undefined) return this.enqueueGlobal(() => this.waitTargets(globalTarget, signal));
+    const key = `chat:${chatId}`;
+    const chatTargets: Array<[string, number]> = [[key, this.chatRate]];
+    if (chatId < 0) chatTargets.push([`group:${chatId}`, this.groupRate]);
+    if (!this.chatQueues.has(key) && this.tryConsume(chatTargets)) {
+      return this.trackChat(
+        key,
+        this.enqueueGlobal(() => this.waitTargets(globalTarget, signal)),
+      );
+    }
+    return this.enqueueChat(key, async () => {
+      await this.waitTargets(chatTargets, signal);
+      await this.enqueueGlobal(() => this.waitTargets(globalTarget, signal));
+    });
+  }
+
 }
 
 function outboundPacingChatId(method: string, params: Record<string, unknown>): number | undefined {
@@ -324,24 +380,30 @@ export class TelegramApi {
     return Math.min(this.maxRetryWaitMs, this.retryBackoffMs * 2 ** (attempt - 1));
   }
 
-  async call<T = any>(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
-    const paceChatId = outboundPacingChatId(method, params);
-    const write = isWriteApiMethod(method);
+  /** Shared retry/429/5xx/safe-JSON path for JSON and multipart Bot API requests. */
+  private async request<T>(
+    method: string,
+    opts: {
+      paceChatId?: number;
+      write: boolean;
+      makeInit: () => RequestInit;
+      signal?: AbortSignal;
+    },
+  ): Promise<T> {
+    const { paceChatId, write, makeInit, signal } = opts;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       if (paceChatId !== undefined) await this.pacer.acquire(paceChatId, signal);
       let res: Response;
       try {
-        res = await this.fetchImpl(this.url(method), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(params),
-          signal,
-        });
+        res = await this.fetchImpl(this.url(method), makeInit());
       } catch (e) {
         if (signal?.aborted) throw e;
         const timeout = isTimeoutError(e);
         const retry = attempt < this.maxAttempts && !(timeout && write);
-        if (!retry) throw e;
+        if (!retry) {
+          if (e instanceof Error) e.message = redactToken(e.message, this.token);
+          throw e;
+        }
         await this.sleep(this.backoffMs(attempt), signal);
         continue;
       }
@@ -373,10 +435,29 @@ export class TelegramApi {
           error_code: res.status,
           description: (res as any).statusText ? `${(res as any).statusText} (non-JSON response)` : "non-JSON response",
         };
+      if (typeof finalBody.description === "string") {
+        finalBody.description = redactToken(finalBody.description, this.token);
+      }
       throw new TelegramError(method, finalBody);
     }
     // Unreachable: loop either returns or throws.
     throw new TelegramError(method, { ok: false, description: "retry loop exhausted" });
+  }
+
+  async call<T = any>(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
+    const paceChatId = outboundPacingChatId(method, params);
+    const write = isWriteApiMethod(method);
+    return this.request<T>(method, {
+      paceChatId,
+      write,
+      signal,
+      makeInit: () => ({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(params),
+        signal,
+      }),
+    });
   }
 
   getMe(signal?: AbortSignal) {
@@ -426,7 +507,13 @@ export class TelegramApi {
   }
 
   async downloadFile(filePath: string, signal?: AbortSignal): Promise<Uint8Array> {
-    const res = await this.fetchImpl(`${this.base}/file/bot${this.token}/${filePath}`, { signal });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.base}/file/bot${this.token}/${filePath}`, { signal });
+    } catch (e) {
+      if (e instanceof Error) e.message = redactToken(e.message, this.token);
+      throw e;
+    }
     if (!res.ok) throw new Error(`downloadFile: HTTP ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
   }
@@ -438,20 +525,23 @@ export class TelegramApi {
     bytes: Uint8Array,
     params: Record<string, string>,
   ): Promise<T> {
-    const form = new FormData();
-    form.set("chat_id", params.chat_id);
-    if (params.caption) form.set("caption", params.caption);
-    if (params.parse_mode) form.set("parse_mode", params.parse_mode);
-    if (params.message_thread_id) form.set("message_thread_id", params.message_thread_id);
-    if (params.reply_to_message_id) form.set("reply_to_message_id", params.reply_to_message_id);
-    if (params.allow_sending_without_reply) form.set("allow_sending_without_reply", params.allow_sending_without_reply);
-    form.set(field, new Blob([bytes as any]), filename);
     const paceChatId = Number(params.chat_id);
-    await this.pacer.acquire(Number.isFinite(paceChatId) ? paceChatId : undefined);
-    const res = await this.fetchImpl(this.url(method), { method: "POST", body: form });
-    const body = (await res.json()) as TgResponse<T>;
-    if (!body.ok) throw new TelegramError(method, body);
-    return body.result as T;
+    const write = isWriteApiMethod(method);
+    return this.request<T>(method, {
+      paceChatId: Number.isFinite(paceChatId) ? paceChatId : undefined,
+      write,
+      makeInit: () => {
+        const form = new FormData();
+        form.set("chat_id", params.chat_id);
+        if (params.caption) form.set("caption", params.caption);
+        if (params.parse_mode) form.set("parse_mode", params.parse_mode);
+        if (params.message_thread_id) form.set("message_thread_id", params.message_thread_id);
+        if (params.reply_to_message_id) form.set("reply_to_message_id", params.reply_to_message_id);
+        if (params.allow_sending_without_reply) form.set("allow_sending_without_reply", params.allow_sending_without_reply);
+        form.set(field, new Blob([bytes as any]), filename);
+        return { method: "POST", body: form };
+      },
+    });
   }
 
   sendPhoto(chatId: number, filename: string, bytes: Uint8Array, caption?: string, threadId?: number, replyTo?: number) {
@@ -506,30 +596,32 @@ export class TelegramApi {
   }
 
   /** Send 2-10 photos/videos/documents as one Telegram album (sendMediaGroup). */
-  async sendMediaGroup(
+  sendMediaGroup(
     chatId: number,
     items: Array<{ kind: "photo" | "video" | "document" | "audio"; filename: string; bytes: Uint8Array; caption?: string }>,
     threadId?: number,
   ): Promise<TgMessage[]> {
-    const form = new FormData();
-    form.set("chat_id", String(chatId));
-    if (threadId) form.set("message_thread_id", String(threadId));
-    const media = items.map((it, i) => {
-      const field = `file${i}`;
-      form.set(field, new Blob([it.bytes as any]), it.filename);
-      return {
-        type: it.kind,
-        media: `attach://${field}`,
-        ...(it.caption ? { caption: it.caption, parse_mode: "HTML" } : {}),
-      };
-    });
-    form.set("media", JSON.stringify(media));
     const paceChatId = Number(chatId);
-    await this.pacer.acquire(Number.isFinite(paceChatId) ? paceChatId : undefined);
-    const res = await this.fetchImpl(this.url("sendMediaGroup"), { method: "POST", body: form });
-    const body = (await res.json()) as TgResponse<TgMessage[]>;
-    if (!body.ok) throw new TelegramError("sendMediaGroup", body);
-    return body.result as TgMessage[];
+    return this.request<TgMessage[]>("sendMediaGroup", {
+      paceChatId: Number.isFinite(paceChatId) ? paceChatId : undefined,
+      write: true,
+      makeInit: () => {
+        const form = new FormData();
+        form.set("chat_id", String(chatId));
+        if (threadId) form.set("message_thread_id", String(threadId));
+        const media = items.map((it, i) => {
+          const field = `file${i}`;
+          form.set(field, new Blob([it.bytes as any]), it.filename);
+          return {
+            type: it.kind,
+            media: `attach://${field}`,
+            ...(it.caption ? { caption: it.caption, parse_mode: "HTML" } : {}),
+          };
+        });
+        form.set("media", JSON.stringify(media));
+        return { method: "POST", body: form };
+      },
+    });
   }
 
   async editMessageText(
@@ -606,7 +698,10 @@ export class TelegramApi {
     } catch (e) {
       // Let the controller migrate and retry when the group was upgraded to a supergroup.
       if (telegramMigrationTarget(e)) throw e;
-      const detail = e instanceof TelegramError ? formatTelegramError(e) : e instanceof Error ? e.message : String(e);
+      const detail = redactToken(
+        e instanceof TelegramError ? formatTelegramError(e) : e instanceof Error ? e.message : String(e),
+        this.token,
+      );
       console.warn(`[tg-agent] setMessageReaction failed for ${chatId}:${messageId} (${emoji || "clear"}): ${detail}`);
       return false;
     }

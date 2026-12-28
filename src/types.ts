@@ -8,6 +8,8 @@ export interface Access {
   approvedBy?: number;
   approvedAt: number;
   lastUsed: number;
+  /** Bootstrap entry from options.chatIDs: not yet confirmed by a real Telegram chat type/title. */
+  bootstrap?: boolean;
 }
 
 /** Entry in the bot's session history (ctx.storage key `tg.sessions`, newest first). */
@@ -86,6 +88,8 @@ export interface FormField {
 export interface PendingForm {
   formID: string;
   sessionID: string;
+  /** Owner private chat where the form card was sent; only answers from this chat are accepted. */
+  chatId: ChatId;
   title: string;
   fields: FormField[];
   cards: CardRef[];

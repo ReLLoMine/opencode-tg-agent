@@ -10,8 +10,8 @@ import { ALLOWED_REACTION_EMOJIS } from "./pure.ts";
  *
  * One pilot agent session shared by all approved Telegram chats.
  * Trigger = incoming text message in any approved chat.
- * Outbound = agent tools (telegram_send / telegram_pass), with a hybrid fallback:
- * if the agent calls neither, the final text is sent back to the origin chat.
+ * Outbound = only agent tools (telegram_send / telegram_send_file / telegram_pass);
+ * plain final assistant text is never delivered to Telegram automatically.
  */
 export default Plugin.define({
   id: "opencode-tg-agent",
@@ -118,7 +118,7 @@ export default Plugin.define({
           "Single: .webp/.tgs/.webm or sticker=true -> sendSticker; photo for png/jpg up to 10 MB; " +
           "voice for .ogg with voice=true; otherwise document up to 50 MB. " +
           'Album: pass "files": [paths]. To send a sticker from a Telegram sticker pack, use telegram_stickers + telegram_sticker. ' +
-          '"to" works like in telegram_send (default "origin"); optional Markdown caption, thread, replyTo.',
+          '"to" works like in telegram_send (default "origin"); optional Markdown caption, thread, replyTo (replyTo applies to a single file; albums do not pass replyTo).',
         input: {
           type: "object",
           properties: {

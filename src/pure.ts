@@ -253,6 +253,26 @@ export function makeAlias(title: string | undefined, chatId: number): string {
   return base || `chat${chatId}`;
 }
 
+/** Unique, normalized alias within the current access map (appends -2, -3, ... on collisions). */
+export function uniqueAlias(
+  title: string | undefined,
+  chatId: number,
+  access: Record<string, Access>,
+): string {
+  const used = new Set(
+    Object.entries(access)
+      .filter(([key]) => key !== String(chatId))
+      .map(([, entry]) => entry.alias.toLowerCase()),
+  );
+  const base = makeAlias(title, chatId);
+  if (!used.has(base.toLowerCase())) return base;
+  for (let i = 2; i < 10000; i++) {
+    const candidate = `${base}-${i}`;
+    if (!used.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${base}-${chatId}`;
+}
+
 export function chatKind(type: string): Access["kind"] {
   if (type === "private" || type === "group" || type === "supergroup" || type === "channel") return type;
   return "private";
@@ -302,7 +322,9 @@ function mediaKindOfMessage(msg: any): string | undefined {
   if (msg.voice) return "voice";
   if (msg.audio) return "audio";
   if (msg.video) return "video";
+  if (msg.video_note) return "video_note";
   if (msg.sticker) return "sticker";
+  if (msg.animation) return "animation";
   return undefined;
 }
 
@@ -404,7 +426,22 @@ export function normalizeReplyQuote(text: string, max = 250): string {
 }
 
 export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Escape text nodes only (&, <, >); quotes are escaped separately inside attributes. */
+function escapeTextHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Escape quotes for an HTML attribute value (text already had &, <, > escaped). */
+function escapeAttrQuotes(s: string): string {
+  return s.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 /** Small Markdown → Telegram-safe HTML converter (code, bold, italic, links, headings). */
@@ -412,16 +449,16 @@ export function markdownToHtml(md: string): string {
   if (!md) return "";
   const codeBlocks: string[] = [];
   let s = md.replace(/```([\w+-]*)\n?([\s\S]*?)```/g, (_m, _lang, code) => {
-    const i = codeBlocks.push(`<pre><code>${escapeHtml(String(code).replace(/\n$/, ""))}</code></pre>`) - 1;
+    const i = codeBlocks.push(`<pre><code>${escapeTextHtml(String(code).replace(/\n$/, ""))}</code></pre>`) - 1;
     return `\u0000CB${i}\u0000`;
   });
   const inline: string[] = [];
   s = s.replace(/`([^`\n]+)`/g, (_m, code) => {
-    const i = inline.push(`<code>${escapeHtml(code)}</code>`) - 1;
+    const i = inline.push(`<code>${escapeTextHtml(code)}</code>`) - 1;
     return `\u0000IC${i}\u0000`;
   });
-  s = escapeHtml(s);
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
+  s = escapeTextHtml(s);
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => `<a href="${escapeAttrQuotes(url)}">${label}</a>`);
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/__([^_\n]+)__/g, "<b>$1</b>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>").replace(/(^|[^_\w])_([^_\n]+)_/g, "$1<i>$2</i>");
   s = s.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
@@ -686,20 +723,33 @@ export const DEFAULT_REPLY_HINT =
 
 export const DEFAULT_PROMPT_TEMPLATE = "{header}\n{replyLine}{text}\n[/telegram]\n{replyHint}{note}{extraBlock}";
 
+/** Sanitize a value placed inside a prompt header `attr="..."`: no quotes, brackets or control chars/newlines. */
+export function sanitizeHeaderAttr(value: unknown): string {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/"/g, "'")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function buildPromptText(origin: Origin, text: string, prompt: PromptOptions = {}): string {
-  const who = origin.userName ? `${origin.userName} (id=${origin.userId})` : `id=${origin.userId}`;
-  const title = origin.title ? ` title="${origin.title}"` : "";
+  const attr = sanitizeHeaderAttr;
+  const whoRaw = origin.userName ? `${origin.userName} (id=${origin.userId})` : `id=${origin.userId}`;
+  const who = attr(whoRaw);
+  const title = origin.title ? ` title="${attr(origin.title)}"` : "";
   const reply = origin.messageId ? ` msg_id=${origin.messageId}` : "";
   const thread = origin.threadId ? ` thread_id=${origin.threadId}` : "";
   const addr = origin.addressed === undefined ? "" : ` addressed="${origin.addressed ? "yes" : "no"}"`;
-  const why = origin.addressedReason ? ` reason="${origin.addressedReason}"` : "";
-  const bot = origin.botUsername ? ` bot="@${origin.botUsername}"` : "";
+  const why = origin.addressedReason ? ` reason="${attr(origin.addressedReason)}"` : "";
+  const bot = origin.botUsername ? ` bot="@${attr(origin.botUsername)}"` : "";
   const senderBot = origin.senderIsBot ? ` sender_is_bot="true"` : "";
-  const eventAttr = origin.event ? ` event="${origin.event}"` : "";
-  const fwd = origin.forwardFrom ? ` forwarded_from="${origin.forwardFrom.replace(/"/g, "'")}"` : "";
-  const header = `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${fwd}${reply}${thread}${addr}${why}${bot}]`;
+  const eventAttr = origin.event ? ` event="${attr(origin.event)}"` : "";
+  const fwd = origin.forwardFrom ? ` forwarded_from="${attr(origin.forwardFrom)}"` : "";
+  const header = `[telegram chat="${attr(origin.alias)}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${fwd}${reply}${thread}${addr}${why}${bot}]`;
   const replyLine = origin.reply
-    ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${origin.reply.author.replace(/"/g, "'")}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
+    ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${attr(origin.reply.author)}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
     : "";
 
   const isOff = (v: string | null | undefined) => v === null || (typeof v === "string" && v.trim() === "");
@@ -992,7 +1042,7 @@ export function approvePending(
     chatId,
     kind: req.kind ?? "private",
     title: req.title,
-    alias: makeAlias(req.title, chatId),
+    alias: uniqueAlias(req.title, chatId, access),
     approvedBy,
     approvedAt: now,
     lastUsed: now,
