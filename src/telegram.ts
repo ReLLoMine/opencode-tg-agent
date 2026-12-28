@@ -27,6 +27,8 @@ export interface SendOptions {
   replyTo?: number;
   keyboard?: InlineKeyboard;
   parseMode?: "HTML";
+  threadId?: number;
+  quote?: string;
 }
 
 export interface TgMessage {
@@ -75,7 +77,16 @@ export class TelegramApi {
       {
         offset,
         timeout: timeoutSec,
-        allowed_updates: allowed ?? ["message", "edited_message", "callback_query", "my_chat_member", "message_reaction"],
+        allowed_updates: allowed ?? [
+          "message",
+          "edited_message",
+          "channel_post",
+          "edited_channel_post",
+          "callback_query",
+          "my_chat_member",
+          "message_reaction",
+          "poll_answer",
+        ],
       },
       signal,
     );
@@ -86,7 +97,12 @@ export class TelegramApi {
       chat_id: chatId,
       text,
       ...(opts.parseMode ? { parse_mode: opts.parseMode } : {}),
-      ...(opts.replyTo ? { reply_to_message_id: opts.replyTo, allow_sending_without_reply: true } : {}),
+      ...(opts.threadId ? { message_thread_id: opts.threadId } : {}),
+      ...(opts.replyTo
+        ? opts.quote
+          ? { reply_parameters: { message_id: opts.replyTo, quote: opts.quote.slice(0, 1024), allow_sending_without_reply: true } }
+          : { reply_to_message_id: opts.replyTo, allow_sending_without_reply: true }
+        : {}),
       ...(opts.keyboard ? { reply_markup: { inline_keyboard: opts.keyboard } } : {}),
     });
   }
@@ -114,6 +130,8 @@ export class TelegramApi {
     form.set("chat_id", params.chat_id);
     if (params.caption) form.set("caption", params.caption);
     if (params.parse_mode) form.set("parse_mode", params.parse_mode);
+    if (params.message_thread_id) form.set("message_thread_id", params.message_thread_id);
+    if (params.reply_to_message_id) form.set("reply_to_message_id", params.reply_to_message_id);
     form.set(field, new Blob([bytes as any]), filename);
     const res = await this.fetchImpl(this.url(method), { method: "POST", body: form });
     const body = (await res.json()) as TgResponse<T>;
@@ -121,26 +139,71 @@ export class TelegramApi {
     return body.result as T;
   }
 
-  sendPhoto(chatId: number, filename: string, bytes: Uint8Array, caption?: string) {
+  sendPhoto(chatId: number, filename: string, bytes: Uint8Array, caption?: string, threadId?: number, replyTo?: number) {
     return this.callMultipart<TgMessage>("sendPhoto", "photo", filename, bytes, {
       chat_id: String(chatId),
       ...(caption ? { caption, parse_mode: "HTML" } : {}),
+      ...(threadId ? { message_thread_id: String(threadId) } : {}),
+      ...(replyTo ? { reply_to_message_id: String(replyTo) } : {}),
     });
   }
 
-  sendDocument(chatId: number, filename: string, bytes: Uint8Array, caption?: string) {
+  sendDocument(chatId: number, filename: string, bytes: Uint8Array, caption?: string, threadId?: number, replyTo?: number) {
     return this.callMultipart<TgMessage>("sendDocument", "document", filename, bytes, {
       chat_id: String(chatId),
       ...(caption ? { caption, parse_mode: "HTML" } : {}),
+      ...(threadId ? { message_thread_id: String(threadId) } : {}),
+      ...(replyTo ? { reply_to_message_id: String(replyTo) } : {}),
     });
   }
 
-  async editMessageText(chatId: number, messageId: number, text: string, keyboard?: InlineKeyboard): Promise<void> {
+  sendVoice(chatId: number, filename: string, bytes: Uint8Array, caption?: string, threadId?: number, replyTo?: number) {
+    return this.callMultipart<TgMessage>("sendVoice", "voice", filename, bytes, {
+      chat_id: String(chatId),
+      ...(caption ? { caption, parse_mode: "HTML" } : {}),
+      ...(threadId ? { message_thread_id: String(threadId) } : {}),
+      ...(replyTo ? { reply_to_message_id: String(replyTo) } : {}),
+    });
+  }
+
+  /** Send 2-10 photos/videos/documents as one Telegram album (sendMediaGroup). */
+  async sendMediaGroup(
+    chatId: number,
+    items: Array<{ kind: "photo" | "video" | "document" | "audio"; filename: string; bytes: Uint8Array; caption?: string }>,
+    threadId?: number,
+  ): Promise<TgMessage[]> {
+    const form = new FormData();
+    form.set("chat_id", String(chatId));
+    if (threadId) form.set("message_thread_id", String(threadId));
+    const media = items.map((it, i) => {
+      const field = `file${i}`;
+      form.set(field, new Blob([it.bytes as any]), it.filename);
+      return {
+        type: it.kind,
+        media: `attach://${field}`,
+        ...(it.caption ? { caption: it.caption, parse_mode: "HTML" } : {}),
+      };
+    });
+    form.set("media", JSON.stringify(media));
+    const res = await this.fetchImpl(this.url("sendMediaGroup"), { method: "POST", body: form });
+    const body = (await res.json()) as TgResponse<TgMessage[]>;
+    if (!body.ok) throw new TelegramError("sendMediaGroup", body);
+    return body.result as TgMessage[];
+  }
+
+  async editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+    keyboard?: InlineKeyboard,
+    parseMode?: "HTML",
+  ): Promise<void> {
     try {
       await this.call("editMessageText", {
         chat_id: chatId,
         message_id: messageId,
         text,
+        ...(parseMode ? { parse_mode: parseMode } : {}),
         ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}),
       });
     } catch (e) {
@@ -157,8 +220,12 @@ export class TelegramApi {
     return this.call("answerCallbackQuery", { callback_query_id: id, ...(text ? { text } : {}) });
   }
 
-  sendChatAction(chatId: number, action = "typing") {
-    return this.call("sendChatAction", { chat_id: chatId, action }).catch(() => undefined);
+  sendChatAction(chatId: number, action = "typing", threadId?: number) {
+    return this.call("sendChatAction", {
+      chat_id: chatId,
+      action,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+    }).catch(() => undefined);
   }
 
   setReaction(chatId: number, messageId: number, emoji: string) {

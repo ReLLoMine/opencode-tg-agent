@@ -108,11 +108,16 @@ opencode-tg-agent/
   продолжают работать.
 - Сборка TinyASR по-прежнему не вендорится (`.tools/` в `.gitignore`).
 
-## 7. Этапы
+## 7. Этапы (выполнено)
 
-1. Аудит + план (этот документ).
-2. `media-plugin/`: вынести вызов `video_digest.py` в инструмент `media_digest`;
-   Telegram-плагин перестаёт вклеивать команду разбора; обновить prompt/README/тесты.
-3. Кроссплатформенные правки (`config.ts`, `video_digest.py`, `build_tinyasr.py`,
-   тесты, `package.json`), README с зависимостями и Windows-инструкцией.
-4. Прогнать тесты/typecheck/проверить загрузку плагинов, коммиты и пуш в `main`.
+1. Аудит + план (этот документ) — `2a63919`.
+2. `media-plugin/`: `media_digest`, Telegram-плагин больше не вклеивает команду разбора —
+   `adef3a5`.
+3. Кроссплатформенные правки (`config.ts`, `video_digest.py`, `build_tinyasr.py`, тесты,
+   `package.json`), README с зависимостями — `7534a36`.
+4. Пробелы Telegram: edited_message, forward_origin, форум-топики (thread-aware
+   send/history), стикеры/анимации, опросы/poll_answer, геолокация/контакты, каналы,
+   исходящие edit/delete/альбомы/голосовые/reply-цитаты, typing на длинных ходах,
+   расширенный Markdown (таблицы/цитаты/спойлеры), ретеншн архива, `namespace`.
+   Остались L-пункты: webhooks, inline, web apps/платежи, полноценный мультибот в одном
+   процессе (см. README «Ограничения»).

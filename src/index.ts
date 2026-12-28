@@ -17,7 +17,10 @@ export default Plugin.define({
   async setup(ctx) {
     const cfg = loadConfig(ctx.options as Record<string, unknown>, ctx.location.directory);
     const api = new TelegramApi(cfg.apiBase, cfg.token);
-    const archive = new MessageArchive(cfg.archiveFile);
+    const archive = new MessageArchive(cfg.archiveFile, {
+      maxBytes: cfg.archiveMaxBytes,
+      retentionDays: cfg.archiveRetentionDays,
+    });
     const agent = new TgAgent(ctx, cfg, api, archive);
 
     const tools = await ctx.tool.transform((editor) => {
@@ -46,8 +49,10 @@ export default Plugin.define({
           type: "object",
           properties: {
             to: { type: "string", description: 'Target: "origin", alias, numeric chat_id, or "*"' },
-            text: { type: "string", description: "Message text (plain text; long text is split at 4096 chars)" },
+            text: { type: "string", description: "Message text (Markdown supported; long text is split at 4096 chars)" },
             replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
+            quote: { type: "string", description: "Optional quote from the replied message (reply-цитата, with replyTo)" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id); default origin topic" },
           },
           required: ["text"],
           additionalProperties: false,
@@ -59,20 +64,61 @@ export default Plugin.define({
       editor.add({
         name: "send_file",
         description:
-          "Upload a local file (photo for png/jpg/webp up to 10 MB, otherwise document up to 50 MB) to an approved chat. " +
-          '"to" works like in telegram_send (default "origin"). Optional Markdown caption.',
+          "Upload a file/photo/voice or an album (2-10 files) to an approved chat. " +
+          "Single: photo for png/jpg/webp up to 10 MB, voice for .ogg with voice=true, otherwise document up to 50 MB. " +
+          'Album: pass "files": [paths]. "to" works like in telegram_send (default "origin"); optional Markdown caption, thread, replyTo.',
         input: {
           type: "object",
           properties: {
             to: { type: "string", description: 'Target: "origin", alias, numeric chat_id, or "*"' },
-            path: { type: "string", description: "Absolute path (or relative to the agent location) of the file" },
-            caption: { type: "string", description: "Optional caption (Markdown)" },
+            path: { type: "string", description: "Single file: absolute path (or relative to the agent location)" },
+            files: {
+              type: "array",
+              items: { type: "string" },
+              description: "Album: 2-10 file paths (photo/video/document)",
+            },
+            caption: { type: "string", description: "Optional caption (Markdown; album caption on first item)" },
+            voice: { type: "boolean", description: "Send single audio file as Telegram voice note" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
+            replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
           },
-          required: ["path"],
           additionalProperties: false,
         },
         options: { namespace: "telegram", codemode: true },
         execute: async (input: any) => ({ content: await agent.toolSendFile(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "edit",
+        description: "Edit a message previously sent by the bot (Markdown supported). Default chat: origin.",
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            messageId: { type: "number", description: "Telegram message_id to edit" },
+            text: { type: "string", description: "New text (Markdown supported)" },
+          },
+          required: ["messageId", "text"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolEdit(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "delete",
+        description: "Delete a message previously sent by the bot. Default chat: origin.",
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            messageId: { type: "number", description: "Telegram message_id to delete" },
+          },
+          required: ["messageId"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolDelete(input ?? {}) }),
       });
 
       editor.add({
@@ -96,6 +142,7 @@ export default Plugin.define({
             chat: { type: "string", description: "Alias or chat_id (default: origin)" },
             before: { type: "number", description: "Only messages with message_id below this value" },
             limit: { type: "number", description: "How many messages (1-100, default 20)" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id) filter" },
           },
           additionalProperties: false,
         },
@@ -114,6 +161,7 @@ export default Plugin.define({
             query: { type: "string", description: "Words to search for" },
             chat: { type: "string", description: "Optional alias or chat_id to limit the search" },
             limit: { type: "number", description: "Max hits (default 20)" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id) filter" },
           },
           required: ["query"],
           additionalProperties: false,

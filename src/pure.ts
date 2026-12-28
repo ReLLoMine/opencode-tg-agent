@@ -59,8 +59,10 @@ export interface InboundMessage {
   mediaMime?: string;
   mediaSize?: number;
   mediaGroupId?: string;
-  event?: "member_joined" | "member_left";
+  event?: string;
   eventText?: string;
+  pollId?: string;
+  forwardFrom?: string;
   threadId?: number;
   edited: boolean;
 }
@@ -112,7 +114,42 @@ export function markdownToHtml(md: string): string {
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/__([^_\n]+)__/g, "<b>$1</b>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>").replace(/(^|[^_\w])_([^_\n]+)_/g, "$1<i>$2</i>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
+  s = s.replace(/\|\|([^|\n]+)\|\|/g, "<tg-spoiler>$1</tg-spoiler>");
   s = s.replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+  // Markdown tables -> monospace <pre> block with aligned columns (Telegram HTML has no <table>).
+  const lines = s.split("\n");
+  const tableOut: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const head = lines[i];
+    const sep = lines[i + 1];
+    const isTableHead = /\|/.test(head) && sep !== undefined && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(sep);
+    if (!isTableHead) {
+      tableOut.push(head);
+      continue;
+    }
+    const parseRow = (row: string): string[] =>
+      row.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map((c) => c.trim());
+    const rows: string[][] = [parseRow(head)];
+    let j = i + 2;
+    while (j < lines.length && /\|/.test(lines[j]) && lines[j].trim() !== "") {
+      rows.push(parseRow(lines[j]));
+      j++;
+    }
+    const cols = Math.max(...rows.map((r) => r.length));
+    const widths = Array.from({ length: cols }, (_, c) => Math.max(...rows.map((r) => (r[c] ?? "").length)));
+    const formatted = rows
+      .map((r) => "| " + Array.from({ length: cols }, (_, c) => (r[c] ?? "").padEnd(widths[c])).join(" | ") + " |")
+      .join("\n");
+    tableOut.push(`<pre>${formatted}</pre>`);
+    i = j - 1;
+  }
+  s = tableOut.join("\n");
+  // Blockquotes: consecutive lines starting with "> ".
+  s = s.replace(/(?:^&gt;\s?.*(?:\n|$))+/gm, (m) => {
+    const inner = m.replace(/^&gt;\s?/gm, "").replace(/\n$/, "");
+    return `<blockquote>${inner}</blockquote>\n`;
+  });
   s = s.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => inline[Number(i)]);
   s = s.replace(/\u0000CB(\d+)\u0000/g, (_m, i) => codeBlocks[Number(i)]);
   return s;
@@ -170,12 +207,26 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaName = msg.audio.file_name || `audio_${msg.message_id}.mp3`;
     mediaMime = msg.audio.mime_type || "audio/mpeg";
     mediaSize = msg.audio.file_size;
-  } else if (msg.sticker) media = "sticker";
+  } else if (msg.sticker) {
+    media = "sticker";
+    const st = msg.sticker;
+    mediaFileId = st.file_id;
+    mediaName = `sticker_${msg.message_id}.${st.is_video ? "webm" : st.is_animated ? "tgs" : "webp"}`;
+    mediaMime = st.is_video ? "video/webm" : st.is_animated ? "application/x-tgsticker" : "image/webp";
+    mediaSize = st.file_size;
+  } else if (msg.animation) {
+    media = "animation";
+    mediaFileId = msg.animation.file_id;
+    mediaName = msg.animation.file_name || `animation_${msg.message_id}.mp4`;
+    mediaMime = msg.animation.mime_type || "video/mp4";
+    mediaSize = msg.animation.file_size;
+  }
   const text = (msg.text ?? msg.caption ?? "").toString();
-  // Service events: members added to / removed from the chat.
+  // Service/system events: members, polls, location/venue, contacts.
+  const userNameOf = (u: any): string => senderName(u) ?? (u?.id !== undefined ? `id=${u.id}` : "unknown");
   let event: InboundMessage["event"];
   let eventText: string | undefined;
-  const userNameOf = (u: any): string => senderName(u) ?? (u?.id !== undefined ? `id=${u.id}` : "unknown");
+  let pollId: string | undefined;
   if (Array.isArray(msg.new_chat_members) && msg.new_chat_members.length > 0) {
     const added = msg.new_chat_members.map(userNameOf).join(", ");
     const by = msg.from ? userNameOf(msg.from) : "";
@@ -186,7 +237,51 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     const by = msg.from && msg.from.id !== msg.left_chat_member.id ? userNameOf(msg.from) : "";
     event = "member_left";
     eventText = `Участник покинул группу: ${left}${by ? `; удалил: ${by}` : ""}`;
+  } else if (msg.poll) {
+    const p = msg.poll;
+    const opts = (Array.isArray(p.options) ? p.options : []).map((o: any, i: number) => `${i + 1}. ${o?.text ?? ""}`).join("\n");
+    const kind = p.type === "quiz" ? "викторина" : "опрос";
+    const closed = p.is_closed ? " (закрыт)" : "";
+    event = "poll";
+    pollId = p.id !== undefined ? String(p.id) : undefined;
+    eventText = `[${kind}${closed}] ${p.question ?? ""}${opts ? "\n" + opts : ""}${p.explanation ? `\nПояснение: ${p.explanation}` : ""}`;
+  } else if (msg.venue) {
+    const v = msg.venue;
+    const loc = v.location ?? {};
+    const coords = loc.latitude !== undefined && loc.longitude !== undefined ? `${loc.latitude},${loc.longitude}` : "";
+    event = "venue";
+    eventText = `[место] ${v.title ?? ""}${v.address ? ` — ${v.address}` : ""}${coords ? ` (${coords}) https://maps.google.com/?q=${coords}` : ""}`.trim();
+  } else if (msg.location) {
+    const loc = msg.location;
+    const coords = `${loc.latitude ?? "?"},${loc.longitude ?? "?"}`;
+    event = "location";
+    eventText = `[геолокация] ${coords} https://maps.google.com/?q=${coords}`;
+  } else if (msg.contact) {
+    const c = msg.contact;
+    const nm = [c.first_name, c.last_name].filter(Boolean).join(" ").trim();
+    event = "contact";
+    eventText = `[контакт] ${nm || "?"}${c.phone_number ? `, тел: ${c.phone_number}` : ""}${c.user_id ? `, user_id=${c.user_id}` : ""}`;
+  } else if (edited) {
+    event = "edited";
   }
+  // Forward origin (new Bot API) + legacy fallback.
+  let forwardFrom: string | undefined;
+  const fo = msg.forward_origin;
+  if (fo) {
+    if (fo.type === "user" && fo.sender_user) forwardFrom = senderName(fo.sender_user);
+    else if (fo.type === "hidden_user") forwardFrom = fo.sender_user_name;
+    else if ((fo.type === "chat" || fo.type === "channel") && fo.sender_chat) {
+      forwardFrom = fo.sender_chat.username
+        ? `${fo.sender_chat.title ?? fo.sender_chat.username} (@${fo.sender_chat.username})`
+        : fo.sender_chat.title;
+    }
+  } else if (msg.forward_from) forwardFrom = senderName(msg.forward_from);
+  else if (msg.forward_from_chat) {
+    forwardFrom = msg.forward_from_chat.username
+      ? `${msg.forward_from_chat.title ?? msg.forward_from_chat.username} (@${msg.forward_from_chat.username})`
+      : msg.forward_from_chat.title;
+  } else if (msg.forward_sender_name) forwardFrom = msg.forward_sender_name;
+  if (msg.is_automatic_forward && !forwardFrom) forwardFrom = "linked channel";
   const reply = msg.reply_to_message;
   let replyToAuthor: string | undefined;
   let replyToText: string | undefined;
@@ -217,7 +312,7 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     fromName: senderName(msg.from),
     fromIsBot: msg.from?.is_bot === true,
     messageId: msg.message_id,
-    dateMs: (msg.date ?? 0) * 1000,
+    dateMs: ((edited ? msg.edit_date ?? msg.date : msg.date) ?? 0) * 1000,
     text,
     media,
     replyTo: reply?.message_id,
@@ -234,6 +329,8 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     mediaGroupId: typeof msg.media_group_id === "string" ? msg.media_group_id : undefined,
     event,
     eventText,
+    pollId,
+    forwardFrom,
     threadId: msg.message_thread_id,
     edited,
   };
@@ -255,6 +352,7 @@ export function buildPromptText(origin: Origin, text: string): string {
   const bot = origin.botUsername ? ` bot="@${origin.botUsername}"` : "";
   const senderBot = origin.senderIsBot ? ` sender_is_bot="true"` : "";
   const eventAttr = origin.event ? ` event="${origin.event}"` : "";
+  const fwd = origin.forwardFrom ? ` forwarded_from="${origin.forwardFrom.replace(/"/g, "'")}"` : "";
   const note =
     origin.addressed === false
       ? `\n[note: сообщение в групповом чате не адресовано тебе явно (нет упоминания @${origin.botUsername ?? "бота"} и это не ответ на твоё сообщение). Если это обычный разговор людей не про тебя — вызови telegram_pass().]\n`
@@ -263,7 +361,7 @@ export function buildPromptText(origin: Origin, text: string): string {
     ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${origin.reply.author.replace(/"/g, "'")}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
     : "";
   return (
-    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${reply}${thread}${addr}${why}${bot}]\n` +
+    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${fwd}${reply}${thread}${addr}${why}${bot}]\n` +
     replyLine +
     `${text}\n` +
     `[/telegram]\n` +
@@ -274,14 +372,23 @@ export function buildPromptText(origin: Origin, text: string): string {
 export function formatHistoryLine(m: ArchivedMsg): string {
   const d = new Date(m.ts);
   const ts = isNaN(d.getTime()) ? "?" : d.toISOString().replace("T", " ").slice(0, 16) + "Z";
-  const who = m.direction === "in" ? m.userName ?? `user${m.userId ?? "?"}` : m.direction === "reaction" ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
+  const isUser = m.direction === "in" || m.direction === "reaction" || m.direction === "edit" || m.direction === "poll_answer";
+  const who = isUser ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
+  const topic = m.threadId ? ` [topic=${m.threadId}]` : "";
+  const fwd = m.forwardFrom ? ` [forwarded from ${m.forwardFrom}]` : "";
   if (m.direction === "reaction") {
     const added = m.reaction?.added?.length ? `+${m.reaction.added.join(" ")}` : "";
     const removed = m.reaction?.removed?.length ? `−${m.reaction.removed.join(" ")}` : "";
-    return `${ts} #${m.messageId} ${who} reaction: ${[added, removed].filter(Boolean).join(" ")}`.trim();
+    return `${ts} #${m.messageId}${topic} ${who} reaction: ${[added, removed].filter(Boolean).join(" ")}`.trim();
+  }
+  if (m.direction === "edit") {
+    return `${ts} #${m.messageId}${topic} ${who} edited: ${(m.text ?? "").trim() || "[empty]"}${fwd}`;
+  }
+  if (m.direction === "poll_answer") {
+    return `${ts} #${m.messageId}${topic} ${who} poll_answer: ${(m.text ?? "").trim()}`;
   }
   const body = m.text?.trim() || (m.media ? `[${m.media}]` : "[empty]");
-  return `${ts} #${m.messageId} ${who}: ${body}`;
+  return `${ts} #${m.messageId}${topic} ${who}${fwd}: ${body}`;
 }
 
 export interface InboundReaction {

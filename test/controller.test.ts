@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
@@ -23,20 +23,27 @@ function makeHarness() {
     mediaGroupDelayMs: 5,
     passReactionTtlMs: 60_000,
     permissionCardTtlMs: 600_000,
+    namespace: "",
+    archiveMaxBytes: 0,
+    archiveRetentionDays: 0,
+    typingIntervalMs: 4000,
   };
   const sent: Array<{ chatId: number; text: string; opts: any }> = [];
   const edits: Array<{ chatId: number; messageId: number; text: string }> = [];
   const deleted: Array<{ chatId: number; messageId: number }> = [];
   const callbacks: string[] = [];
   const reactions: Array<{ chatId: number; messageId: number; emoji: string }> = [];
+  const media: any[] = [];
+  const chatActions: any[] = [];
   let nextMsgId = 1000;
   const api: any = {
     sendMessage: async (chatId: number, text: string, opts: any = {}) => {
       sent.push({ chatId, text, opts });
       return { message_id: ++nextMsgId };
     },
-    editMessageText: async (chatId: number, messageId: number, text: string) => {
+    editMessageText: async (chatId: number, messageId: number, text: string, _kb?: any, parseMode?: string) => {
       edits.push({ chatId, messageId, text });
+      media.push({ kind: "edit", chatId, messageId, text, parseMode });
     },
     deleteMessage: async (chatId: number, messageId: number) => {
       deleted.push({ chatId, messageId });
@@ -44,7 +51,25 @@ function makeHarness() {
     answerCallbackQuery: async (id: string, text?: string) => {
       callbacks.push(`${id}:${text ?? ""}`);
     },
-    sendChatAction: async () => undefined,
+    sendChatAction: async (chatId: number, action = "typing", threadId?: number) => {
+      chatActions.push({ chatId, action, threadId });
+    },
+    sendPhoto: async (chatId: number, filename: string, _bytes: any, caption?: string, threadId?: number, replyTo?: number) => {
+      media.push({ kind: "photo", chatId, filename, caption, threadId, replyTo });
+      return { message_id: ++nextMsgId };
+    },
+    sendDocument: async (chatId: number, filename: string, _bytes: any, caption?: string, threadId?: number, replyTo?: number) => {
+      media.push({ kind: "document", chatId, filename, caption, threadId, replyTo });
+      return { message_id: ++nextMsgId };
+    },
+    sendVoice: async (chatId: number, filename: string, _bytes: any, caption?: string, threadId?: number, replyTo?: number) => {
+      media.push({ kind: "voice", chatId, filename, caption, threadId, replyTo });
+      return { message_id: ++nextMsgId };
+    },
+    sendMediaGroup: async (chatId: number, items: any[], threadId?: number) => {
+      media.push({ kind: "album", chatId, items, threadId });
+      return items.map(() => ({ message_id: ++nextMsgId }));
+    },
     setReaction: async (chatId: number, messageId: number, emoji: string) => {
       reactions.push({ chatId, messageId, emoji });
     },
@@ -123,7 +148,7 @@ function makeHarness() {
     ...extra,
   });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, prompts, permReplies, formReplies, synthetics, archive, msg, cleanup };
+  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, prompts, permReplies, formReplies, synthetics, archive, msg, cleanup };
 }
 
 test("approved chat message triggers one session; replies go only through tools", async () => {
@@ -862,6 +887,219 @@ test("backlog messages are archived but do not trigger", async () => {
     await h.agent.handleMessage(h.msg(-100, 8, "old stuff", { date: old }));
     assert.equal(h.prompts.length, 0);
     assert.equal(h.archive.read({ chatId: -100 }).length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("edited_message is archived as edit and wakes the agent with event=edited", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleUpdate({
+      edited_message: h.msg(-100, 40, "исправленный текст", {
+        date: undefined,
+        edit_date: Math.floor(Date.now() / 1000),
+      }),
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /event="edited"/);
+    assert.match(h.prompts[0].text, /\[сообщение отредактировано\] исправленный текст/);
+    const hist = h.archive.read({ chatId: -100 });
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].direction, "edit");
+    assert.equal(hist[0].text, "исправленный текст");
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // groupPolicy=addressed: edit in group without mention is archived only
+    h.agent.cfg.groupPolicy = "addressed";
+    await h.agent.handleUpdate({
+      edited_message: h.msg(-100, 41, "ещё правка", { edit_date: Math.floor(Date.now() / 1000) }),
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.archive.read({ chatId: -100 }).length, 2);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("forwarded messages carry forwarded_from in prompt and archive", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(
+      h.msg(-100, 50, "новость", { forward_origin: { type: "channel", sender_chat: { id: 9, title: "News", username: "news" } } }),
+    );
+    assert.match(h.prompts[0].text, /forwarded_from="News \(@news\)"/);
+    assert.equal(h.archive.read({ chatId: -100 })[0].forwardFrom, "News (@news)");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("stickers/animations are downloaded; polls, location, contacts and poll answers are handled", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(
+      h.msg(-100, 60, "", { sticker: { file_id: "st1", is_video: false, is_animated: false, file_size: 10 } }),
+    );
+    assert.match(h.prompts[0].text, /\[вложение sticker: .*sticker_60\.webp/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(
+      h.msg(-100, 61, "", { animation: { file_id: "an1", file_name: "fun.gif", mime_type: "image/gif", file_size: 20 } }),
+    );
+    assert.match(h.prompts[1].text, /\[вложение animation: .*fun\.gif/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(
+      h.msg(-100, 62, "", { poll: { id: "poll1", question: "Куда идём?", options: [{ text: "В кино" }, { text: "Домой" }], type: "regular" } }),
+    );
+    assert.equal(h.prompts.length, 3);
+    assert.match(h.prompts[2].text, /event="poll"/);
+    assert.match(h.prompts[2].text, /\[опрос\] Куда идём\?/);
+    assert.match(h.prompts[2].text, /1\. В кино/);
+    const pollArchive = h.archive.read({ chatId: -100 });
+    assert.ok(pollArchive.some((m) => m.event === "poll"));
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // passive poll_answer update: archived, does not wake the agent
+    h.agent.access["-100"].lastUsed = 1;
+    await h.agent.handleUpdate({
+      poll_answer: { poll_id: "poll1", user: { id: 7, first_name: "Vasya", username: "vasya" }, option_ids: [1] },
+    });
+    assert.equal(h.prompts.length, 3);
+    const pa = h.archive.read({ chatId: -100 }).find((m) => m.direction === "poll_answer");
+    assert.ok(pa);
+    assert.match(pa!.text!, /option_ids=\[1\]/);
+
+    await h.agent.handleMessage(h.msg(-100, 63, "", { location: { latitude: 55.75, longitude: 37.62 } }));
+    assert.match(h.prompts[3].text, /event="location"/);
+    assert.match(h.prompts[3].text, /maps\.google\.com/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(h.msg(-100, 64, "", { venue: { title: "Cafe", address: "Main st", location: { latitude: 1, longitude: 2 } } }));
+    assert.match(h.prompts[4].text, /event="venue"/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(h.msg(-100, 65, "", { contact: { phone_number: "+7999", first_name: "Ivan", user_id: 42 } }));
+    assert.match(h.prompts[5].text, /event="contact"/);
+    assert.match(h.prompts[5].text, /\+7999/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("channel_post and edited_channel_post are handled for approved channels", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.access["-555"] = { chatId: -555, kind: "channel", title: "News", alias: "news", approvedAt: 1, lastUsed: 1 };
+    const nowSec = Math.floor(Date.now() / 1000);
+    await h.agent.handleUpdate({
+      channel_post: { chat: { id: -555, type: "channel", title: "News" }, message_id: 1, date: nowSec, text: "пост в канале" },
+    });
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /chat="news"/);
+    assert.match(h.prompts[0].text, /пост в канале/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    await h.agent.handleUpdate({
+      edited_channel_post: { chat: { id: -555, type: "channel", title: "News" }, message_id: 1, date: nowSec - 10, edit_date: nowSec, text: "исправленный пост" },
+    });
+    assert.equal(h.prompts.length, 2);
+    assert.match(h.prompts[1].text, /event="edited"/);
+    assert.match(h.prompts[1].text, /исправленный пост/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("forum topics: outbound replies carry message_thread_id; history filters by thread", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 70, "в топике", { message_thread_id: 77 }));
+    assert.match(h.prompts[0].text, /thread_id=77/);
+    const res = await h.agent.toolSend({ to: "origin", text: "ответ в топик" });
+    assert.match(res, /work \(chat_id -100\)/);
+    const outgoing = h.sent.find((s) => s.text === "ответ в топик" && s.chatId === -100)!;
+    assert.equal(outgoing.opts.threadId, 77);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const outEntry = h.archive.read({ chatId: -100, threadId: 77 }).find((m) => m.direction === "out");
+    assert.ok(outEntry);
+    assert.equal(outEntry!.threadId, 77);
+    const text77 = await h.agent.toolHistory({ chat: "work", thread: 77 });
+    assert.match(text77, /\[topic=77\]/);
+    assert.match(text77, /ответ в топик/);
+    const text99 = await h.agent.toolHistory({ chat: "work", thread: 99 });
+    assert.match(text99, /пуста/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("typing indicator refreshes during long turn and stops on finish", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.typingIntervalMs = 1000;
+    await h.agent.handleMessage(h.msg(-100, 80, "долгая задача", { message_thread_id: 5 }));
+    const turn = h.agent.activeTurn();
+    assert.ok(turn.typingTimer);
+    await new Promise((r) => setTimeout(r, 1150));
+    const calls = h.chatActions.filter((a) => a.chatId === -100 && a.action === "typing");
+    assert.ok(calls.length >= 2, `typing calls=${calls.length}`);
+    assert.ok(calls.every((c) => c.threadId === 5));
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    assert.equal(h.agent.activeTurn(), undefined);
+    assert.equal(h.agent.turns.size, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("outbound tools: quote/reply, edit, delete, album and voice", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 90, "вопрос", { message_thread_id: 3 }));
+    await h.agent.toolSend({ to: "origin", text: "цитирую", replyTo: 90, quote: "вопро" });
+    const quoted = h.sent.find((s) => s.text === "цитирую" && s.chatId === -100)!;
+    assert.equal(quoted.opts.replyTo, 90);
+    assert.equal(quoted.opts.quote, "вопро");
+    assert.equal(quoted.opts.threadId, 3);
+
+    const resEdit = await h.agent.toolEdit({ chat: "work", messageId: 1234, text: "**новый**" });
+    assert.match(resEdit, /отредактировано/);
+    const editCall = h.media.find((m) => m.kind === "edit" && m.messageId === 1234)!;
+    assert.ok(editCall);
+    assert.equal(editCall.text, "<b>новый</b>");
+    assert.equal(editCall.parseMode, "HTML");
+
+    const resDel = await h.agent.toolDelete({ chat: "work", messageId: 1234 });
+    assert.match(resDel, /удалено/);
+    assert.ok(h.deleted.some((d) => d.chatId === -100 && d.messageId === 1234));
+
+    // album: create 2 temp files
+    const a = join(tmpdir(), `tg-a-${process.pid}.jpg`);
+    const b = join(tmpdir(), `tg-b-${process.pid}.jpg`);
+    writeFileSync(a, Buffer.from([1, 2, 3]));
+    writeFileSync(b, Buffer.from([4, 5, 6]));
+    try {
+      const resAlbum = await h.agent.toolSendFile({ to: "origin", files: [a, b], caption: "альбом", thread: 3 });
+      assert.match(resAlbum, /work \(chat_id -100\)/);
+      const album = h.media.find((m) => m.kind === "album")!;
+      assert.ok(album);
+      assert.equal(album.items.length, 2);
+      assert.equal(album.threadId, 3);
+
+      const ogg = join(tmpdir(), `tg-v-${process.pid}.ogg`);
+      writeFileSync(ogg, Buffer.from([7, 8, 9]));
+      try {
+        const resVoice = await h.agent.toolSendFile({ to: "origin", path: ogg, voice: true, caption: "голос" });
+        assert.match(resVoice, /message_id=/);
+        assert.ok(h.media.some((m) => m.kind === "voice" && m.filename === `tg-v-${process.pid}.ogg`));
+      } finally {
+        try { rmSync(ogg, { force: true }); } catch { /* ignore */ }
+      }
+    } finally {
+      rmSync(a, { force: true });
+      rmSync(b, { force: true });
+    }
   } finally {
     h.cleanup();
   }

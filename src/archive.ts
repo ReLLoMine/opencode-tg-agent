@@ -1,25 +1,37 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ArchivedMsg } from "./types.ts";
 
+export interface ArchiveOptions {
+  maxBytes?: number;
+  retentionDays?: number;
+}
+
 /**
- * Append-only JSONL archive of approved-chat messages (in + out).
- * Deliberately dependency-free; fine for personal volumes.
+ * Append-only JSONL archive of approved-chat messages (in + out + events).
+ * Deliberately dependency-free; fine for personal volumes. Optional retention:
+ * maxBytes (keep newest entries within budget) and retentionDays (drop older entries).
  */
 export class MessageArchive {
   private seen = new Set<string>();
   private loaded = false;
+  private pruning = false;
+  private readonly maxBytes: number;
+  private readonly retentionDays: number;
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, opts: ArchiveOptions = {}) {
     mkdirSync(dirname(file), { recursive: true });
     if (!existsSync(file)) writeFileSync(file, "", "utf8");
+    this.maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : 0;
+    this.retentionDays = Number(opts.retentionDays) > 0 ? Number(opts.retentionDays) : 0;
+    if (this.maxBytes > 0 || this.retentionDays > 0) this.prune();
   }
 
   private key(m: ArchivedMsg): string {
-    if (m.direction === "reaction") {
-      // reactions are repeatable events on the same message: key by actor + time + payload
-      const payload = (m.reaction?.added ?? []).join(",") + "/" + (m.reaction?.removed ?? []).join(",");
-      return `${m.chatId}:${m.messageId}:reaction:${m.userId ?? "?"}:${m.ts}:${payload}`;
+    if (m.direction !== "in" && m.direction !== "out") {
+      // repeatable events on the same message (reactions, edits, poll answers): key by time/actor/payload
+      const payload = m.reaction ? (m.reaction.added ?? []).join(",") + "/" + (m.reaction.removed ?? []).join(",") : "";
+      return `${m.chatId}:${m.messageId}:${m.direction}:${m.userId ?? "?"}:${m.ts}:${payload}`;
     }
     return `${m.chatId}:${m.messageId}:${m.direction}`;
   }
@@ -37,8 +49,55 @@ export class MessageArchive {
     this.seen.add(key);
     try {
       appendFileSync(this.file, JSON.stringify(msg) + "\n", "utf8");
+      if (this.maxBytes > 0 || this.retentionDays > 0) this.prune();
     } catch {
       // archive must never break message flow
+    }
+  }
+
+  /** Drop entries older than retentionDays and the oldest entries until the file fits maxBytes. */
+  prune(now = Date.now()): void {
+    if (this.pruning) return;
+    if (this.maxBytes <= 0 && this.retentionDays <= 0) return;
+    this.pruning = true;
+    try {
+      let all = this.readAll();
+      if (this.retentionDays > 0) {
+        const cutoff = now - this.retentionDays * 86_400_000;
+        all = all.filter((m) => (m.ts || 0) >= cutoff);
+      }
+      let lines = all.map((m) => JSON.stringify(m));
+      if (this.maxBytes > 0) {
+        let total = lines.reduce((s, l) => s + Buffer.byteLength(l) + 1, 0);
+        let drop = 0;
+        while (drop < lines.length - 1 && total > this.maxBytes) {
+          total -= Buffer.byteLength(lines[drop]) + 1;
+          drop++;
+        }
+        lines = lines.slice(drop);
+      }
+      const content = lines.length ? lines.join("\n") + "\n" : "";
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      writeFileSync(tmp, content, "utf8");
+      renameSync(tmp, this.file);
+      this.seen = new Set<string>();
+      for (const l of lines) {
+        try {
+          this.seen.add(this.key(JSON.parse(l) as ArchivedMsg));
+        } catch {
+          // ignore
+        }
+      }
+      this.loaded = true;
+    } catch {
+      try {
+        const tmp = `${this.file}.${process.pid}.tmp`;
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    } finally {
+      this.pruning = false;
     }
   }
 
@@ -57,24 +116,32 @@ export class MessageArchive {
     return out;
   }
 
-  read(input: { chatId: number; beforeMessageId?: number; limit?: number }): ArchivedMsg[] {
+  read(input: { chatId: number; beforeMessageId?: number; limit?: number; threadId?: number }): ArchivedMsg[] {
     const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
-    const all = this.readAll().filter((m) => m.chatId === input.chatId);
+    const all = this.readAll().filter(
+      (m) =>
+        m.chatId === input.chatId &&
+        (input.threadId === undefined || m.threadId === input.threadId),
+    );
     const filtered =
       input.beforeMessageId !== undefined ? all.filter((m) => m.messageId < input.beforeMessageId!) : all;
     filtered.sort((a, b) => a.ts - b.ts || a.messageId - b.messageId);
     return filtered.slice(-limit);
   }
 
-  search(input: { chatId?: number; query: string; limit?: number }): ArchivedMsg[] {
+  search(input: { chatId?: number; query: string; limit?: number; threadId?: number }): ArchivedMsg[] {
     const limit = Math.min(Math.max(input.limit ?? 20, 1), 50);
     const needle = input.query.trim().toLowerCase();
     if (!needle) return [];
     const terms = needle.split(/\s+/);
-    const all = this.readAll().filter((m) => input.chatId === undefined || m.chatId === input.chatId);
+    const all = this.readAll().filter(
+      (m) =>
+        (input.chatId === undefined || m.chatId === input.chatId) &&
+        (input.threadId === undefined || m.threadId === input.threadId),
+    );
     const hits = all.filter((m) => {
       const reaction = m.reaction ? `${m.reaction.added.join(" ")} ${m.reaction.removed.join(" ")}` : "";
-      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction}`.toLowerCase();
+      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
     hits.sort((a, b) => b.ts - a.ts);

@@ -39,7 +39,7 @@ const K_SESSION = "tg.session";
 const K_LEASE = "tg.lease";
 const K_OWNER = "tg.owner";
 const LEASE_TTL_MS = 90_000;
-const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio"]);
+const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio", "sticker", "animation"]);
 
 const HELP = [
   "Агент в Telegram. Просто напиши сообщение в этот чат — оно уйдёт агенту.",
@@ -94,6 +94,7 @@ export class TgAgent {
   private permissionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private forms = new Map<string, PendingForm>();
   private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
+  private pollMeta = new Map<string, { chatId: number; messageId: number }>();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
   private currentReaction = new Map<string, string>();
   private reactionToken = 0;
@@ -119,14 +120,18 @@ export class TgAgent {
     return this.ctx.session;
   }
 
+  private kk(base: string): string {
+    return this.cfg.namespace ? `${this.cfg.namespace}:${base}` : base;
+  }
+
   async start(): Promise<void> {
     const kv = this.ctx.storage;
-    this.access = ((await kv.get(K_ACCESS).catch(() => undefined)) as Record<string, Access>) ?? {};
-    this.pending = ((await kv.get(K_PENDING).catch(() => undefined)) as Record<string, PendingAccess>) ?? {};
-    this.offset = Number(await kv.get(K_OFFSET).catch(() => 0)) || 0;
-    const stored = await kv.get(K_SESSION).catch(() => undefined);
+    this.access = ((await kv.get(this.kk(K_ACCESS)).catch(() => undefined)) as Record<string, Access>) ?? {};
+    this.pending = ((await kv.get(this.kk(K_PENDING)).catch(() => undefined)) as Record<string, PendingAccess>) ?? {};
+    this.offset = Number(await kv.get(this.kk(K_OFFSET)).catch(() => 0)) || 0;
+    const stored = await kv.get(this.kk(K_SESSION)).catch(() => undefined);
     if (typeof stored === "string" && stored) this.sessionID = stored;
-    const storedOwner = await kv.get(K_OWNER).catch(() => undefined);
+    const storedOwner = await kv.get(this.kk(K_OWNER)).catch(() => undefined);
     if (typeof storedOwner === "number" && Number.isFinite(storedOwner)) this.ownerChatId = storedOwner;
 
     let changed = false;
@@ -173,12 +178,14 @@ export class TgAgent {
     this.reactionTimers.clear();
     for (const t of this.permissionTimers.values()) clearTimeout(t);
     this.permissionTimers.clear();
+    for (const turn of this.turns.values()) this.stopTyping(turn);
+    this.turns.clear();
     // Release the poller lease immediately so a reloaded instance takes over without waiting for TTL.
     if (this.leaseHeld) {
       this.leaseHeld = false;
-      const cur = (await this.ctx.storage.get(K_LEASE).catch(() => undefined)) as { owner?: string } | undefined;
+      const cur = (await this.ctx.storage.get(this.kk(K_LEASE)).catch(() => undefined)) as { owner?: string } | undefined;
       if (cur?.owner === this.ownerId) {
-        await this.ctx.storage.set(K_LEASE, { owner: this.ownerId, at: 0 }).catch(() => undefined);
+        await this.ctx.storage.set(this.kk(K_LEASE), { owner: this.ownerId, at: 0 }).catch(() => undefined);
       }
     }
   }
@@ -187,8 +194,8 @@ export class TgAgent {
   private async refreshState(): Promise<void> {
     try {
       const [a, p] = await Promise.all([
-        this.ctx.storage.get(K_ACCESS),
-        this.ctx.storage.get(K_PENDING),
+        this.ctx.storage.get(this.kk(K_ACCESS)),
+        this.ctx.storage.get(this.kk(K_PENDING)),
       ]);
       this.access = ((a as Record<string, Access>) ?? this.access) || {};
       this.pending = ((p as Record<string, PendingAccess>) ?? this.pending) || {};
@@ -198,20 +205,20 @@ export class TgAgent {
   }
 
   private async saveAccess(): Promise<void> {
-    await this.ctx.storage.set(K_ACCESS, this.access).catch((e: unknown) => this.warn("save access", e));
+    await this.ctx.storage.set(this.kk(K_ACCESS), this.access).catch((e: unknown) => this.warn("save access", e));
   }
 
   private async savePending(): Promise<void> {
-    await this.ctx.storage.set(K_PENDING, this.pending).catch((e: unknown) => this.warn("save pending", e));
+    await this.ctx.storage.set(this.kk(K_PENDING), this.pending).catch((e: unknown) => this.warn("save pending", e));
   }
 
   private async saveOffset(): Promise<void> {
-    await this.ctx.storage.set(K_OFFSET, this.offset).catch((e: unknown) => this.warn("save offset", e));
+    await this.ctx.storage.set(this.kk(K_OFFSET), this.offset).catch((e: unknown) => this.warn("save offset", e));
   }
 
   private async saveSession(id: string): Promise<void> {
     this.sessionID = id;
-    await this.ctx.storage.set(K_SESSION, id).catch((e: unknown) => this.warn("save session", e));
+    await this.ctx.storage.set(this.kk(K_SESSION), id).catch((e: unknown) => this.warn("save session", e));
   }
 
   // ------------------------------------------------------------------ lease
@@ -219,9 +226,9 @@ export class TgAgent {
   private async renewLease(): Promise<boolean> {
     const kv = this.ctx.storage;
     const now = Date.now();
-    const cur = (await kv.get(K_LEASE).catch(() => undefined)) as { owner?: string; at?: number } | undefined;
+    const cur = (await kv.get(this.kk(K_LEASE)).catch(() => undefined)) as { owner?: string; at?: number } | undefined;
     if (!cur || cur.owner === this.ownerId || now - (cur.at ?? 0) > LEASE_TTL_MS) {
-      await kv.set(K_LEASE, { owner: this.ownerId, at: now }).catch(() => undefined);
+      await kv.set(this.kk(K_LEASE), { owner: this.ownerId, at: now }).catch(() => undefined);
       this.leaseHeld = true;
       return true;
     }
@@ -300,7 +307,7 @@ export class TgAgent {
     switch (type) {
       case "session.execution.started": {
         const turn = this.turns.get(String(d.sessionID ?? ""));
-        if (turn) void this.api.sendChatAction(turn.origin.chatId, "typing");
+        if (turn) void this.api.sendChatAction(turn.origin.chatId, "typing", turn.origin.threadId);
         return;
       }
       case "session.execution.succeeded": {
@@ -340,10 +347,11 @@ export class TgAgent {
 
   private async handleUpdate(u: any): Promise<void> {
     await this.refreshState();
-    if (u.message) return this.handleMessage(u.message);
-    if (u.edited_message) return;
+    if (u.message || u.channel_post) return this.handleMessage(u.message ?? u.channel_post);
+    if (u.edited_message || u.edited_channel_post) return this.handleEditedMessage(u.edited_message ?? u.edited_channel_post);
     if (u.callback_query) return this.handleCallback(u.callback_query);
     if (u.message_reaction) return this.handleReaction(u.message_reaction);
+    if (u.poll_answer) return this.handlePollAnswer(u.poll_answer);
     if (u.my_chat_member) {
       const m = u.my_chat_member;
       const st = m.new_chat_member?.status;
@@ -386,6 +394,71 @@ export class TgAgent {
     return Object.values(this.access).sort((a, b) => b.lastUsed - a.lastUsed);
   }
 
+  /** Passive poll answers (voter_chat/user + option ids) are archived if the poll was seen in an approved chat. */
+  private async handlePollAnswer(raw: any): Promise<void> {
+    const pollId = raw?.poll_id !== undefined ? String(raw.poll_id) : "";
+    const meta = pollId ? this.pollMeta.get(pollId) : undefined;
+    if (!meta || !this.isApproved(meta.chatId)) return;
+    const who = raw.user ? `${raw.user.first_name ?? ""}${raw.user.last_name ? " " + raw.user.last_name : ""}`.trim() || raw.user.username || `id=${raw.user.id}` : raw.voter_chat?.title || "unknown";
+    const options = Array.isArray(raw.option_ids) ? raw.option_ids.join(", ") : "";
+    this.archive.append({
+      chatId: meta.chatId,
+      messageId: meta.messageId,
+      ts: Date.now(),
+      direction: "poll_answer",
+      userId: raw.user?.id,
+      userName: raw.user?.username ? `${who} (@${raw.user.username})` : who,
+      text: `poll ${pollId}: option_ids=[${options}]`,
+    });
+  }
+
+  /** Edited message/post: archive as edit event and wake the agent with the updated text. */
+  private async handleEditedMessage(raw: any): Promise<void> {
+    const m = parseTgMessage(raw, true);
+    if (!m) return;
+    const entry = this.access[String(m.chatId)];
+    if (!entry) return;
+    entry.lastUsed = Date.now();
+    const text = (m.text || m.eventText || (m.media ? `[${m.media}]` : "")).trim();
+    if (!text) return;
+    this.archive.append({
+      chatId: m.chatId,
+      messageId: m.messageId,
+      ts: m.dateMs || Date.now(),
+      direction: "edit",
+      userId: m.fromId,
+      userName: m.fromName,
+      text,
+      event: "edited",
+      ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
+      replyTo: m.replyTo,
+      threadId: m.threadId,
+    });
+    const fresh = m.dateMs >= this.startedAt - this.cfg.startupGraceMs;
+    if (!fresh) return;
+    const { addressed, reason } = this.computeAddressing(m, text);
+    if (this.isGroup(m) && this.cfg.groupPolicy === "addressed" && !addressed) return;
+    const origin: Origin = {
+      chatId: m.chatId,
+      alias: entry.alias,
+      title: entry.title,
+      userId: m.fromId,
+      userName: m.fromName,
+      messageId: m.messageId,
+      threadId: m.threadId,
+      addressed,
+      addressedReason: reason,
+      botUsername: this.botUsername,
+      event: "edited",
+      ...(m.fromIsBot ? { senderIsBot: true } : {}),
+      ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
+      ...(m.replyTo !== undefined
+        ? { reply: { messageId: m.replyTo, author: m.replyToAuthor, text: m.replyToText ?? "" } }
+        : {}),
+    };
+    await this.trigger(origin, `[сообщение отредактировано] ${text}`);
+  }
+
   private async handleMessage(raw: any): Promise<void> {
     const m = parseTgMessage(raw);
     if (!m) return;
@@ -414,9 +487,13 @@ export class TgAgent {
         text: m.text || m.eventText || undefined,
         media: m.media,
         ...(m.event ? { event: m.event } : {}),
+        ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
         replyTo: m.replyTo,
         threadId: m.threadId,
       });
+    }
+    if (m.event === "poll" && m.pollId) {
+      this.pollMeta.set(m.pollId, { chatId: m.chatId, messageId: m.messageId });
     }
 
     const fresh = m.dateMs >= this.startedAt - this.cfg.startupGraceMs;
@@ -509,6 +586,7 @@ export class TgAgent {
       botUsername: this.botUsername,
       ...(m.fromIsBot ? { senderIsBot: true } : {}),
       ...(m.event ? { event: m.event } : {}),
+      ...(m.forwardFrom ? { forwardFrom: m.forwardFrom } : {}),
       ...(m.replyTo !== undefined
         ? { reply: { messageId: m.replyTo, author: m.replyToAuthor, text: m.replyToText ?? "" } }
         : {}),
@@ -615,6 +693,7 @@ export class TgAgent {
       addressedReason: reason,
       botUsername: this.botUsername,
       ...(first.fromIsBot ? { senderIsBot: true } : {}),
+      ...(first.forwardFrom ? { forwardFrom: first.forwardFrom } : {}),
       ...(first.replyTo !== undefined
         ? { reply: { messageId: first.replyTo, author: first.replyToAuthor, text: first.replyToText ?? "" } }
         : {}),
@@ -913,7 +992,7 @@ export class TgAgent {
     };
     this.turns.set(sessionID, turn);
     await this.applyReaction(item.origin.chatId, item.origin.messageId, "👀");
-    await this.api.sendChatAction(item.origin.chatId, "typing");
+    this.startTyping(turn);
     try {
       const payload: any = {
         sessionID,
@@ -923,8 +1002,9 @@ export class TgAgent {
       if (item.files && item.files.length > 0) payload.files = item.files;
       await this.ctx.session.prompt(payload);
     } catch (e) {
+      this.stopTyping(turn);
       this.turns.delete(sessionID);
-      await this.sendText(item.origin.chatId, `⚠️ Не удалось отправить запрос: ${describeError(e)}`);
+      await this.sendText(item.origin.chatId, `⚠️ Не удалось отправить запрос: ${describeError(e)}`, undefined, item.origin.threadId);
       await this.pumpQueue(sessionID);
     }
   }
@@ -941,9 +1021,32 @@ export class TgAgent {
     await this.startTurn(sessionID, next);
   }
 
+  /** Telegram "typing…" expires after ~5s: refresh it while a turn is running. */
+  private startTyping(turn: Turn): void {
+    this.stopTyping(turn);
+    const chatId = turn.origin.chatId;
+    const threadId = turn.origin.threadId;
+    turn.typingChatId = chatId;
+    turn.typingThreadId = threadId;
+    void this.api.sendChatAction(chatId, "typing", threadId);
+    const timer = setInterval(() => {
+      void this.api.sendChatAction(chatId, "typing", threadId);
+    }, Math.max(1000, this.cfg.typingIntervalMs));
+    timer.unref?.();
+    turn.typingTimer = timer;
+  }
+
+  private stopTyping(turn: Turn): void {
+    if (turn.typingTimer) {
+      clearInterval(turn.typingTimer);
+      turn.typingTimer = undefined;
+    }
+  }
+
   private async finishTurn(sessionID: string, kind: "ok" | "error" | "interrupted", error?: string): Promise<void> {
     const turn = this.turns.get(sessionID);
     if (!turn) return;
+    this.stopTyping(turn);
     this.turns.delete(sessionID);
     const chatId = turn.origin.chatId;
     try {
@@ -963,10 +1066,10 @@ export class TgAgent {
         }
       } else if (kind === "interrupted") {
         await finishReaction("");
-        await this.sendText(chatId, "⏹ Прервано.");
+        await this.sendText(chatId, "⏹ Прервано.", undefined, turn.origin.threadId);
       } else {
         await finishReaction("😢");
-        await this.sendText(chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`);
+        await this.sendText(chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`, undefined, turn.origin.threadId);
       }
     } catch (e) {
       this.warn("finishTurn projection failed:", describeError(e));
@@ -1008,7 +1111,7 @@ export class TgAgent {
     if (this.cfg.ownerChatId !== undefined) return; // explicit config wins
     if (this.ownerChatId === chatId) return;
     this.ownerChatId = chatId;
-    await this.ctx.storage.set(K_OWNER, chatId).catch(() => undefined);
+    await this.ctx.storage.set(this.kk(K_OWNER), chatId).catch(() => undefined);
   }
 
   private async deleteCards(cards: CardRef[]): Promise<void> {
@@ -1181,43 +1284,66 @@ export class TgAgent {
 
   // --------------------------------------------------------------- outbound
 
-  private appendOutbound(chatId: number, messageId: number, text: string, mediaPath?: string): void {
+  private appendOutbound(
+    chatId: number,
+    messageId: number,
+    text: string,
+    opts: { mediaPath?: string; threadId?: number; replyTo?: number } = {},
+  ): void {
     this.archive.append({
       chatId,
       messageId,
       ts: Date.now(),
       direction: "out",
       text,
-      ...(mediaPath ? { mediaPath } : {}),
+      ...(opts.mediaPath ? { mediaPath: opts.mediaPath } : {}),
+      ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     });
   }
 
   /** Send plain message (optional Markdown → Telegram HTML, falls back to plain text on parse errors). */
-  private async sendOne(chatId: number, raw: string, opts: { replyTo?: number; markdown?: boolean } = {}): Promise<number> {
+  private async sendOne(
+    chatId: number,
+    raw: string,
+    opts: { replyTo?: number; markdown?: boolean; threadId?: number; quote?: string } = {},
+  ): Promise<number> {
     const useMd = opts.markdown !== false;
     if (useMd) {
       try {
         const sent = await this.api.sendMessage(chatId, markdownToHtml(raw), {
           replyTo: opts.replyTo,
+          quote: opts.quote,
+          threadId: opts.threadId,
           parseMode: "HTML",
         });
-        this.appendOutbound(chatId, sent.message_id, raw);
+        this.appendOutbound(chatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
         return sent.message_id;
       } catch (e) {
         // fall through to plain text for entity/parse errors only
         if (!(e instanceof TelegramError)) throw e;
       }
     }
-    const sent = await this.api.sendMessage(chatId, raw, { replyTo: opts.replyTo });
-    this.appendOutbound(chatId, sent.message_id, raw);
+    const sent = await this.api.sendMessage(chatId, raw, {
+      replyTo: opts.replyTo,
+      quote: opts.quote,
+      threadId: opts.threadId,
+    });
+    this.appendOutbound(chatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
     return sent.message_id;
   }
 
-  private async sendText(chatId: number, text: string, replyTo?: number): Promise<number[]> {
+  private async sendText(chatId: number, text: string, replyTo?: number, threadId?: number, quote?: string): Promise<number[]> {
     const ids: number[] = [];
     for (const [i, chunk] of splitText(text, 3500).entries()) {
       try {
-        ids.push(await this.sendOne(chatId, chunk, { replyTo: i === 0 ? replyTo : undefined }));
+        ids.push(
+          await this.sendOne(chatId, chunk, {
+            replyTo: i === 0 ? replyTo : undefined,
+            quote: i === 0 ? quote : undefined,
+            threadId,
+          }),
+        );
       } catch (e) {
         this.warn(`sendMessage to ${chatId} failed:`, describeError(e));
         break;
@@ -1267,50 +1393,159 @@ export class TgAgent {
       .join("\n");
   }
 
-  async toolSend(input: { to?: string; text?: string; replyTo?: number }): Promise<string> {
+  private threadFor(t: Access, inputThread: unknown): number | undefined {
+    if (inputThread !== undefined && inputThread !== null && inputThread !== "" && Number.isFinite(Number(inputThread))) {
+      return Number(inputThread);
+    }
+    const turn = this.activeTurn();
+    if (turn && turn.origin.chatId === t.chatId) return turn.origin.threadId;
+    return undefined;
+  }
+
+  async toolSend(input: { to?: string; text?: string; replyTo?: number; quote?: string; thread?: number }): Promise<string> {
     await this.refreshState();
     const text = String(input?.text ?? "");
     if (!text.trim()) throw new Error("text is required");
     const targets = this.resolveTargets(input?.to);
     const replyTo = Number.isFinite(Number(input?.replyTo)) && input?.replyTo ? Number(input.replyTo) : undefined;
+    const quote = typeof input?.quote === "string" && input.quote.trim() ? input.quote : undefined;
     const turn = this.activeTurn();
     if (turn) turn.explicit = true;
     const results: string[] = [];
     for (const t of targets) {
-      const ids = await this.sendText(t.chatId, text, replyTo);
+      const threadId = this.threadFor(t, input?.thread);
+      const ids = await this.sendText(t.chatId, text, replyTo, threadId, quote);
       if (turn && ids.length > 0) turn.sent.push({ chatId: t.chatId, text });
       results.push(`${t.alias} (chat_id ${t.chatId})${ids.length ? ` message_id=${ids.join(",")}` : " — не отправлено"}`);
     }
     return `Отправлено: ${results.join("; ")}`;
   }
 
-  async toolSendFile(input: { to?: string; path?: string; caption?: string }): Promise<string> {
+  private resolveFilePath(rawPath: string): string {
+    const expanded = expandHome(rawPath.trim());
+    return isAbsolute(expanded) ? expanded : resolve(this.ctx.location?.directory ?? process.cwd(), expanded);
+  }
+
+  async toolSendFile(input: {
+    to?: string;
+    path?: string;
+    files?: string[];
+    caption?: string;
+    voice?: boolean;
+    thread?: number;
+    replyTo?: number;
+  }): Promise<string> {
     await this.refreshState();
-    const rawPath = String(input?.path ?? "").trim();
-    if (!rawPath) throw new Error("path is required");
-    const expanded = expandHome(rawPath);
-    const path = isAbsolute(expanded) ? expanded : resolve(this.ctx.location?.directory ?? process.cwd(), expanded);
-    const bytes = readFileSync(path);
-    if (bytes.length > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
-    const name = basename(path);
+    const rawPaths = Array.isArray(input?.files) && input.files.length > 0
+      ? input.files.map(String)
+      : input?.path
+        ? [String(input.path)]
+        : [];
+    if (rawPaths.length === 0) throw new Error("path or files is required");
+    if (rawPaths.length > 10) throw new Error("Telegram album supports at most 10 files");
+    const paths = rawPaths.map((p) => this.resolveFilePath(p));
     const caption = typeof input?.caption === "string" ? input.caption.trim() : undefined;
     const targets = this.resolveTargets(input?.to);
     const turn = this.activeTurn();
     if (turn) turn.explicit = true;
-    const isPhoto = /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
     const results: string[] = [];
+
+    if (paths.length > 1) {
+      // Outbound album (sendMediaGroup): 2-10 photo/video/document items, caption on the first.
+      const items = paths.map((p) => {
+        const bytes = readFileSync(p);
+        if (bytes.length > 50 * 1024 * 1024) throw new Error(`file too large: ${p}`);
+        const filename = basename(p);
+        const kind: "photo" | "video" | "document" =
+          /\.(png|jpe?g|webp)$/i.test(filename) && bytes.length <= 10 * 1024 * 1024
+            ? "photo"
+            : /\.(mp4|mov|webm|mkv)$/i.test(filename)
+              ? "video"
+              : "document";
+        return { kind, filename, bytes: new Uint8Array(bytes), path: p };
+      });
+      for (const t of targets) {
+        try {
+          const threadId = this.threadFor(t, input?.thread);
+          const sent = await this.api.sendMediaGroup(
+            t.chatId,
+            items.map((it, i) => ({
+              kind: it.kind,
+              filename: it.filename,
+              bytes: it.bytes,
+              ...(i === 0 && caption ? { caption: markdownToHtml(caption) } : {}),
+            })),
+            threadId,
+          );
+          sent.forEach((msg: any, i: number) => {
+            this.appendOutbound(t.chatId, msg.message_id, i === 0 && caption ? caption : `[file ${items[i]?.filename ?? ""}]`, {
+              mediaPath: items[i]?.path,
+              threadId,
+              replyTo: i === 0 ? input?.replyTo : undefined,
+            });
+          });
+          if (turn) turn.sent.push({ chatId: t.chatId, text: caption ?? "" });
+          results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.map((m: any) => m.message_id).join(",")}`);
+        } catch (e) {
+          results.push(`${t.alias} — ошибка: ${describeError(e)}`);
+        }
+      }
+      return `Отправлено: ${results.join("; ")}`;
+    }
+
+    const path = paths[0];
+    const bytes = readFileSync(path);
+    if (bytes.length > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
+    const name = basename(path);
+    const isPhoto = /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
+    const isVoice = input?.voice === true || /\.(ogg|opus)$/i.test(name);
     for (const t of targets) {
       try {
-        const sent = isPhoto
-          ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), caption ? markdownToHtml(caption) : undefined)
-          : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), caption ? markdownToHtml(caption) : undefined);
-        this.appendOutbound(t.chatId, sent.message_id, caption ?? `[file ${name}]`, path);
+        const threadId = this.threadFor(t, input?.thread);
+        const cap = caption ? markdownToHtml(caption) : undefined;
+        const sent = isVoice
+          ? await this.api.sendVoice(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+          : isPhoto
+            ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+            : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo);
+        this.appendOutbound(t.chatId, sent.message_id, caption ?? `[file ${name}]`, {
+          mediaPath: path,
+          threadId,
+          replyTo: input?.replyTo,
+        });
+        if (turn) turn.sent.push({ chatId: t.chatId, text: caption ?? "" });
         results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
       } catch (e) {
         results.push(`${t.alias} — ошибка: ${describeError(e)}`);
       }
     }
     return `Отправлено: ${results.join("; ")}`;
+  }
+
+  /** Edit an outbound message sent by the bot (Markdown supported). */
+  async toolEdit(input: { chat?: string; messageId?: number; text?: string }): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const text = String(input?.text ?? "");
+    if (!text.trim()) throw new Error("text is required");
+    const target = this.resolveHistoryChat(input?.chat);
+    try {
+      await this.api.editMessageText(target.chatId, messageId, markdownToHtml(text), undefined, "HTML");
+    } catch (e) {
+      if (!(e instanceof TelegramError)) throw e;
+      await this.api.editMessageText(target.chatId, messageId, text);
+    }
+    return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) отредактировано.`;
+  }
+
+  async toolDelete(input: { chat?: string; messageId?: number }): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const target = this.resolveHistoryChat(input?.chat);
+    await this.api.deleteMessage(target.chatId, messageId);
+    return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) удалено.`;
   }
 
   toolPass(): string {
@@ -1330,25 +1565,27 @@ export class TgAgent {
     return this.resolveTargets(String(chat))[0];
   }
 
-  async toolHistory(input: { chat?: string; before?: number; limit?: number }): Promise<string> {
+  async toolHistory(input: { chat?: string; before?: number; limit?: number; thread?: number }): Promise<string> {
     await this.refreshState();
     const target = this.resolveHistoryChat(input?.chat);
     const msgs = this.archive.read({
       chatId: target.chatId,
       beforeMessageId: input?.before ? Number(input.before) : undefined,
       limit: input?.limit ? Number(input.limit) : 20,
+      threadId: input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) ? Number(input.thread) : undefined,
     });
     if (msgs.length === 0) return `История чата ${target.alias} пуста.`;
     return `История ${target.alias} (${target.chatId}):\n${msgs.map(formatHistoryLine).join("\n")}`;
   }
 
-  async toolSearch(input: { query?: string; chat?: string; limit?: number }): Promise<string> {
+  async toolSearch(input: { query?: string; chat?: string; limit?: number; thread?: number }): Promise<string> {
     await this.refreshState();
     const query = String(input?.query ?? "").trim();
     if (!query) throw new Error("query is required");
     let chatId: number | undefined;
     if (input?.chat && String(input.chat).trim() !== "") chatId = this.resolveTargets(String(input.chat))[0].chatId;
-    const hits = this.archive.search({ chatId, query, limit: input?.limit ? Number(input.limit) : 20 });
+    const threadId = input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) ? Number(input.thread) : undefined;
+    const hits = this.archive.search({ chatId, query, limit: input?.limit ? Number(input.limit) : 20, threadId });
     if (hits.length === 0) return `Ничего не найдено по запросу "${query}".`;
     const aliasOf = (id: number) => this.access[String(id)]?.alias ?? String(id);
     return hits.map((m) => `[${aliasOf(m.chatId)}] ${formatHistoryLine(m)}`).join("\n");

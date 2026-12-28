@@ -38,6 +38,7 @@ export interface Origin {
   botUsername?: string;
   senderIsBot?: boolean;
   event?: string;
+  forwardFrom?: string;
   reply?: { messageId: number; author?: string; text: string };
 }
 
@@ -45,12 +46,13 @@ export interface ArchivedMsg {
   chatId: ChatId;
   messageId: number;
   ts: number;
-  direction: "in" | "out" | "reaction";
+  direction: "in" | "out" | "reaction" | "edit" | "poll_answer";
   reaction?: { added: string[]; removed: string[] };
   userId?: number;
   userName?: string;
   text?: string;
   event?: string;
+  forwardFrom?: string;
   media?: string;
   mediaPath?: string;
   replyTo?: number;
@@ -101,6 +103,9 @@ export interface Turn {
   startedAt: number;
   sent: Array<{ chatId: number; text: string }>;
   reactionMessages: Array<{ chatId: number; messageId: number }>;
+  typingTimer?: ReturnType<typeof setInterval>;
+  typingChatId?: number;
+  typingThreadId?: number;
 }
 
 export interface QueueItem {

@@ -19,6 +19,10 @@ export interface AgentConfig {
   passReactionTtlMs: number;
   permissionCardTtlMs: number;
   ownerChatId?: number;
+  namespace: string;
+  archiveMaxBytes: number;
+  archiveRetentionDays: number;
+  typingIntervalMs: number;
 }
 
 export function expandHome(p: string): string {
@@ -57,7 +61,9 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     process.platform === "win32"
       ? join(env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "opencode")
       : join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode");
-  const archiveDefault = join(archiveBase, "tg-agent", "archive.jsonl");
+  const namespace =
+    typeof opts.namespace === "string" ? opts.namespace.trim().replace(/[^\w.-]+/g, "_") : "";
+  const archiveDefault = join(archiveBase, "tg-agent", ...(namespace ? [namespace] : []), "archive.jsonl");
 
   const chatIDs = Array.isArray(opts.chatIDs)
     ? opts.chatIDs.map((v) => Number(v)).filter((v) => Number.isFinite(v))
@@ -83,5 +89,9 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     ownerChatId:
       opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,
+    namespace,
+    archiveMaxBytes: Number(opts.archiveMaxBytes) > 0 ? Number(opts.archiveMaxBytes) : 0,
+    archiveRetentionDays: Number(opts.archiveRetentionDays) > 0 ? Number(opts.archiveRetentionDays) : 0,
+    typingIntervalMs: Number(opts.typingIntervalMs) > 0 ? Number(opts.typingIntervalMs) : 4_000,
   };
 }

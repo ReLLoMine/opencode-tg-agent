@@ -7,6 +7,7 @@ import {
   approvePending,
   buildPromptText,
   describeFormFields,
+  formatHistoryLine,
   markdownToHtml,
   parseFormAnswer,
   parseTgMessage,
@@ -375,6 +376,111 @@ test("loadConfig reads token file and env overrides", () => {
     const cfg2 = loadConfig({ env: { TG_AGENT_BOT_TOKEN: "999:zzz" } }, dir);
     assert.equal(cfg2.token, "999:zzz");
     assert.throws(() => loadConfig({ env: {} }, dir));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseTgMessage: edited uses edit_date, forward origin, sticker/animation, poll, location, contact", () => {
+  const edited = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2, first_name: "V" },
+    message_id: 5,
+    date: 1000,
+    edit_date: 2000,
+    text: "fixed text",
+  }, true)!;
+  assert.equal(edited.dateMs, 2000000);
+  assert.equal(edited.event, "edited");
+  assert.equal(edited.edited, true);
+
+  const fwd = parseTgMessage({
+    chat: { id: 1, type: "private" },
+    from: { id: 2, first_name: "V" },
+    message_id: 6,
+    date: 1,
+    text: "news",
+    forward_origin: { type: "channel", sender_chat: { id: 9, title: "News", username: "news" } },
+  })!;
+  assert.equal(fwd.forwardFrom, "News (@news)");
+  const fwdLegacy = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 7, date: 1, text: "x", forward_sender_name: "Anon" })!;
+  assert.equal(fwdLegacy.forwardFrom, "Anon");
+
+  const st = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 8, date: 1, sticker: { file_id: "st1", is_video: false, is_animated: false, file_size: 10 } })!;
+  assert.equal(st.media, "sticker");
+  assert.equal(st.mediaFileId, "st1");
+  assert.equal(st.mediaName, "sticker_8.webp");
+  const anim = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 9, date: 1, animation: { file_id: "an1", file_name: "fun.gif", mime_type: "image/gif", file_size: 20 } })!;
+  assert.equal(anim.media, "animation");
+  assert.equal(anim.mediaFileId, "an1");
+  assert.equal(anim.mediaName, "fun.gif");
+
+  const poll = parseTgMessage({ chat: { id: -1, type: "group" }, from: { id: 2 }, message_id: 10, date: 1, poll: { id: "p1", question: "Куда?", options: [{ text: "A" }, { text: "B" }], type: "quiz", correct_option_id: 1 } })!;
+  assert.equal(poll.event, "poll");
+  assert.equal(poll.pollId, "p1");
+  assert.match(poll.eventText!, /\[викторина\] Куда\?/);
+  assert.match(poll.eventText!, /1\. A\n2\. B/);
+
+  const loc = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 11, date: 1, location: { latitude: 55.75, longitude: 37.62 } })!;
+  assert.equal(loc.event, "location");
+  assert.match(loc.eventText!, /55\.75,37\.62/);
+  assert.match(loc.eventText!, /maps\.google\.com/);
+  const venue = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 12, date: 1, venue: { title: "Cafe", address: "Main st", location: { latitude: 1, longitude: 2 } } })!;
+  assert.equal(venue.event, "venue");
+  assert.match(venue.eventText!, /Cafe — Main st/);
+  const contact = parseTgMessage({ chat: { id: 1, type: "private" }, from: { id: 2 }, message_id: 13, date: 1, contact: { phone_number: "+79990000000", first_name: "Ivan", last_name: "P", user_id: 42 } })!;
+  assert.equal(contact.event, "contact");
+  assert.match(contact.eventText!, /Ivan P, тел: \+79990000000, user_id=42/);
+});
+
+test("buildPromptText includes forwarded_from; history shows edit/topic/forward", () => {
+  const text = buildPromptText(
+    { chatId: 1, alias: "me", userId: 2, messageId: 5, event: "edited", forwardFrom: "News (@news)", threadId: 7 },
+    "new text",
+  );
+  assert.match(text, /event="edited"/);
+  assert.match(text, /forwarded_from="News \(@news\)"/);
+  assert.match(text, /thread_id=7/);
+  const editLine = formatHistoryLine({ chatId: 1, messageId: 5, ts: 0, direction: "edit", userName: "V", text: "new text", threadId: 7, forwardFrom: "News" });
+  assert.match(editLine, /#5 \[topic=7\] V edited: new text \[forwarded from News\]/);
+  const pollLine = formatHistoryLine({ chatId: 1, messageId: 10, ts: 0, direction: "poll_answer", userName: "V", text: "poll p1: option_ids=[1]" });
+  assert.match(pollLine, /V poll_answer: poll p1/);
+});
+
+test("markdownToHtml: tables -> pre, blockquote, spoiler, strikethrough", () => {
+  const tbl = markdownToHtml("| A | B |\n|---|---|\n| 1 | 22 |\n| 333 | 4 |");
+  assert.match(tbl, /<pre>\| A   \| B  \|/);
+  assert.match(tbl, /\| 333 \| 4  \|<\/pre>/);
+  assert.equal(markdownToHtml("> quote line"), "<blockquote>quote line</blockquote>\n");
+  assert.equal(markdownToHtml("||secret|| ~~old~~"), "<tg-spoiler>secret</tg-spoiler> <s>old</s>");
+});
+
+test("MessageArchive: thread filter, edit/poll_answer events, retentionDays and maxBytes pruning", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tg-agent-arch-"));
+  try {
+    const file = join(dir, "a.jsonl");
+    const now = Date.now();
+    const old = new MessageArchive(file);
+    old.append({ chatId: 1, messageId: 1, ts: now - 10 * 86_400_000, direction: "in", text: "ancient" });
+    old.append({ chatId: 1, messageId: 2, ts: now, direction: "in", text: "topic7", threadId: 7 });
+    old.append({ chatId: 1, messageId: 2, ts: now + 1, direction: "edit", text: "topic7 edited", threadId: 7 });
+    old.append({ chatId: 1, messageId: 2, ts: now + 2, direction: "edit", text: "topic7 edited again", threadId: 7 });
+    assert.equal(old.read({ chatId: 1, threadId: 7 }).length, 3);
+    assert.equal(old.read({ chatId: 1, threadId: 8 }).length, 0);
+
+    // retention: drops entry older than 1 day
+    const ret = new MessageArchive(join(dir, "ret.jsonl"), { retentionDays: 1 });
+    ret.append({ chatId: 1, messageId: 1, ts: now - 3 * 86_400_000, direction: "in", text: "old" });
+    ret.append({ chatId: 1, messageId: 2, ts: now, direction: "in", text: "fresh" });
+    const retMsg = new MessageArchive(join(dir, "ret.jsonl"));
+    assert.deepEqual(retMsg.read({ chatId: 1 }).map((m) => m.text), ["fresh"]);
+
+    // maxBytes: keeps newest entries within budget
+    const cap = new MessageArchive(join(dir, "cap.jsonl"), { maxBytes: 260 });
+    for (let i = 0; i < 10; i++) cap.append({ chatId: 1, messageId: 100 + i, ts: now + i, direction: "in", text: "x".repeat(60) });
+    const kept = new MessageArchive(join(dir, "cap.jsonl")).read({ chatId: 1, limit: 100 });
+    assert.ok(kept.length > 0 && kept.length < 10, `kept=${kept.length}`);
+    assert.ok(kept[kept.length - 1].messageId === 109);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
