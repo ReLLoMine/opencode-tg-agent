@@ -64,9 +64,11 @@ export default Plugin.define({
       editor.add({
         name: "send_file",
         description:
-          "Upload a file/photo/voice or an album (2-10 files) to an approved chat. " +
-          "Single: photo for png/jpg/webp up to 10 MB, voice for .ogg with voice=true, otherwise document up to 50 MB. " +
-          'Album: pass "files": [paths]. "to" works like in telegram_send (default "origin"); optional Markdown caption, thread, replyTo.',
+          "Upload a file/photo/voice/sticker or an album (2-10 files) to an approved chat. " +
+          "Single: .webp/.tgs/.webm or sticker=true -> sendSticker; photo for png/jpg up to 10 MB; " +
+          "voice for .ogg with voice=true; otherwise document up to 50 MB. " +
+          'Album: pass "files": [paths]. To send a sticker from a Telegram sticker pack, use telegram_stickers + telegram_sticker. ' +
+          '"to" works like in telegram_send (default "origin"); optional Markdown caption, thread, replyTo.',
         input: {
           type: "object",
           properties: {
@@ -79,6 +81,7 @@ export default Plugin.define({
             },
             caption: { type: "string", description: "Optional caption (Markdown; album caption on first item)" },
             voice: { type: "boolean", description: "Send single audio file as Telegram voice note" },
+            sticker: { type: "boolean", description: "Force send as Telegram sticker (sendSticker; also auto for .webp/.tgs/.webm)" },
             thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
             replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
           },
@@ -86,6 +89,51 @@ export default Plugin.define({
         },
         options: { namespace: "telegram", codemode: true },
         execute: async (input: any) => ({ content: await agent.toolSendFile(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "stickers",
+        description:
+          'Show stickers of a Telegram sticker pack (getStickerSet, cached): pack name from link t.me/addstickers/<name> -> ' +
+          "list `index. emoji — file_id (type/animated/video)`. Optional emoji filter. Without name — show cached packs " +
+          "pack -> emojis. Then send one with telegram_sticker({setName, emoji|index}) or telegram_sticker({sticker: file_id}).",
+        input: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Sticker pack name (from t.me/addstickers/<name>); omit to list cached packs" },
+            emoji: { type: "string", description: "Optional: only stickers with this emoji" },
+            limit: { type: "number", description: "Max lines (1-100, default 40)" },
+            refresh: { type: "boolean", description: "Bypass cache and fetch getStickerSet again" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolStickers(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "sticker",
+        description:
+          "Send a Telegram sticker via sendSticker. Either pass sticker=file_id, or setName + emoji (first match; " +
+          "optional index=1..N within matches, e.g. 2 for the second 😂 in the pack), or setName + index (1-based in pack). " +
+          'Recommended flow: telegram_stickers({name:"pack"}) -> pick emoji/file_id -> telegram_sticker({to:"origin", setName, emoji}). ' +
+          'Default chat: origin; supports thread and replyTo.',
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: 'Target: "origin", alias, numeric chat_id, or "*"' },
+            chat: { type: "string", description: "Alias for to" },
+            sticker: { type: "string", description: "Sticker file_id (from telegram_stickers)" },
+            setName: { type: "string", description: "Sticker pack name (from t.me/addstickers/<name>)" },
+            emoji: { type: "string", description: "Emoji to pick from the pack (e.g. 😂)" },
+            index: { type: "number", description: "1-based index within emoji matches, or within the whole pack if no emoji" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
+            replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolSticker(input ?? {}) }),
       });
 
       editor.add({

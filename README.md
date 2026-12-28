@@ -72,7 +72,13 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   `telegram_history`/`telegram_search` умеют фильтровать `thread`.
 - **Исходящие инструменты**: `telegram_send` (Markdown, `replyTo`, `quote` — reply-цитата,
   `thread`), `telegram_send_file` (файл/фото/документ/gif, `voice: true` — голосовое,
-  `files: [...]` — альбом 2–10 через `sendMediaGroup`), `telegram_edit`, `telegram_delete`,
+  `files: [...]` — альбом 2–10 через `sendMediaGroup`; локальный `.webp/.tgs/.webm` или
+  `sticker: true` — через `sendSticker`), **`telegram_stickers({name?, emoji?, limit?,
+  refresh?})`** — список стикеров пака через `getStickerSet` (кэш 1 ч; `index. emoji —
+  file_id (type/animated/video)`, без `name` — сводка закэшированных паков «пак → эмодзи»),
+  **`telegram_sticker({sticker? | setName+emoji/index?, to?/chat?, thread?, replyTo?})`** —
+  отправка стикера через `sendSticker` (по `file_id` или выбор из пака по эмодзи/индексу),
+  `telegram_edit`, `telegram_delete`,
   `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
   сообщение; можно молча поставить 😂/🎉/👍 и вызвать `telegram_pass()`; реакция агента
   защищена от автоочистки статусов `finishTurn`/`stop`, пишется в архив как `reaction` с

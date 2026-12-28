@@ -42,6 +42,12 @@ const K_LEASE = "tg.lease";
 const K_OWNER = "tg.owner";
 const LEASE_TTL_MS = 90_000;
 const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", "voice", "audio", "sticker", "animation"]);
+const STICKER_CACHE_TTL_MS = 3_600_000;
+const STICKER_EXT_RE = /\.(webp|tgs|webm)$/i;
+
+function emojiBase(e: string): string {
+  return e.replace(/\uFE0F/g, "").trim();
+}
 
 const HELP = [
   "Агент в Telegram. Просто напиши сообщение в этот чат — оно уйдёт агенту.",
@@ -97,6 +103,10 @@ export class TgAgent {
   private forms = new Map<string, PendingForm>();
   private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
   private pollMeta = new Map<string, { chatId: number; messageId: number }>();
+  private stickerSets = new Map<
+    string,
+    { name: string; title: string; sticker_type: string; stickers: any[]; fetchedAt: number }
+  >();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
   private currentReaction = new Map<string, string>();
   private agentReactionKeys = new Set<string>();
@@ -1516,6 +1526,7 @@ export class TgAgent {
     files?: string[];
     caption?: string;
     voice?: boolean;
+    sticker?: boolean;
     thread?: number;
     replyTo?: number;
   }): Promise<string> {
@@ -1581,29 +1592,154 @@ export class TgAgent {
     const bytes = readFileSync(path);
     if (bytes.length > 50 * 1024 * 1024) throw new Error("file is too large for Bot API (max 50 MB)");
     const name = basename(path);
-    const isPhoto = /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
-    const isVoice = input?.voice === true || /\.(ogg|opus)$/i.test(name);
+    const isSticker = input?.sticker === true || STICKER_EXT_RE.test(name);
+    const isPhoto = !isSticker && /\.(png|jpe?g|webp)$/i.test(name) && bytes.length <= 10 * 1024 * 1024;
+    const isVoice = !isSticker && (input?.voice === true || /\.(ogg|opus)$/i.test(name));
     for (const t of targets) {
       try {
         const threadId = this.threadFor(t, input?.thread);
         const cap = caption ? markdownToHtml(caption) : undefined;
-        const sent = isVoice
-          ? await this.api.sendVoice(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
-          : isPhoto
-            ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
-            : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo);
-        this.appendOutbound(t.chatId, sent.message_id, caption ?? `[file ${name}]`, {
+        const sent = isSticker
+          ? await this.api.sendSticker(t.chatId, { filename: name, bytes: new Uint8Array(bytes) }, threadId, input?.replyTo)
+          : isVoice
+            ? await this.api.sendVoice(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+            : isPhoto
+              ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+              : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo);
+        this.appendOutbound(t.chatId, sent.message_id, isSticker ? `[sticker ${name}]` : caption ?? `[file ${name}]`, {
           mediaPath: path,
           threadId,
           replyTo: input?.replyTo,
         });
-        if (turn) turn.sent.push({ chatId: t.chatId, text: caption ?? "" });
+        if (turn) turn.sent.push({ chatId: t.chatId, text: isSticker ? `[sticker ${name}]` : caption ?? "" });
         results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
       } catch (e) {
         results.push(`${t.alias} — ошибка: ${describeError(e)}`);
       }
     }
     return `Отправлено: ${results.join("; ")}`;
+  }
+
+  private async getStickerPack(nameRaw: string, refresh = false) {
+    const name = nameRaw.trim().replace(/^https?:\/\/t\.me\/addstickers\//i, "");
+    if (!name) throw new Error("name of sticker pack is required (e.g. from t.me/addstickers/<name>)");
+    const cached = this.stickerSets.get(name);
+    if (cached && !refresh && Date.now() - cached.fetchedAt < STICKER_CACHE_TTL_MS) return cached;
+    const res = await this.api.call("getStickerSet", { name });
+    if (!res || !Array.isArray(res.stickers)) throw new Error(`Стикерпак "${name}" не найден`);
+    const pack = {
+      name: typeof res.name === "string" ? res.name : name,
+      title: typeof res.title === "string" ? res.title : name,
+      sticker_type: typeof res.sticker_type === "string" ? res.sticker_type : "regular",
+      stickers: res.stickers,
+      fetchedAt: Date.now(),
+    };
+    this.stickerSets.set(name, pack);
+    this.stickerSets.set(pack.name, pack);
+    return pack;
+  }
+
+  private stickerDesc(s: any): string {
+    const flags = [s?.is_animated ? "animated" : "", s?.is_video ? "video" : ""].filter(Boolean).join(", ");
+    return `${s?.type ?? "sticker"}${flags ? ` (${flags})` : ""}`;
+  }
+
+  /** List stickers of a pack (cached getStickerSet), or summaries of cached packs when name is omitted. */
+  async toolStickers(input: { name?: string; emoji?: string; limit?: number; refresh?: boolean }): Promise<string> {
+    await this.refreshState();
+    const name = String(input?.name ?? "").trim();
+    if (!name) {
+      if (this.stickerSets.size === 0) {
+        return "Кэш стикерпаков пуст. Укажи name (например из ссылки t.me/addstickers/<name>).";
+      }
+      const seen = new Set<string>();
+      const lines: string[] = [];
+      for (const p of this.stickerSets.values()) {
+        if (seen.has(p.name)) continue;
+        seen.add(p.name);
+        const emojis = [...new Set(p.stickers.map((s: any) => s.emoji).filter(Boolean))].slice(0, 30).join(" ");
+        lines.push(`${p.name} — ${p.title} (${p.stickers.length}): ${emojis || "—"}`);
+      }
+      return lines.join("\n");
+    }
+    const pack = await this.getStickerPack(name, input?.refresh === true);
+    let items: Array<{ s: any; idx: number }> = pack.stickers.map((s: any, i: number) => ({ s, idx: i + 1 }));
+    const emojiFilter = typeof input?.emoji === "string" && input.emoji.trim() ? input.emoji.trim() : "";
+    if (emojiFilter) {
+      const q = emojiBase(emojiFilter);
+      items = items.filter((x) => emojiBase(String(x.s?.emoji ?? "")) === q);
+      if (items.length === 0) {
+        const avail = [...new Set(pack.stickers.map((s: any) => s.emoji).filter(Boolean))].slice(0, 40).join(" ");
+        throw new Error(`В паке ${pack.name} нет стикера с эмодзи ${emojiFilter}. Есть: ${avail}`);
+      }
+    }
+    const limit = Math.min(Math.max(Number(input?.limit) || 40, 1), 100);
+    const lines = [
+      `Пак ${pack.name} — ${pack.title} (${pack.sticker_type}), всего ${pack.stickers.length}${emojiFilter ? `, совпадений по ${emojiFilter}: ${items.length}` : ""}:`,
+    ];
+    for (const x of items.slice(0, limit)) {
+      lines.push(`${x.idx}. ${x.s?.emoji ?? "•"} — ${x.s?.file_id} (${this.stickerDesc(x.s)})`);
+    }
+    if (items.length > limit) lines.push(`… ещё ${items.length - limit}`);
+    return lines.join("\n");
+  }
+
+  /** Send a sticker by file_id or from a sticker pack (setName + emoji/index) via sendSticker. */
+  async toolSticker(input: {
+    to?: string;
+    chat?: string;
+    sticker?: string;
+    setName?: string;
+    emoji?: string;
+    index?: number;
+    thread?: number;
+    replyTo?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const targets = this.resolveTargets(input?.to ?? input?.chat ?? "origin");
+    let fileId = String(input?.sticker ?? "").trim();
+    let emoji = String(input?.emoji ?? "").trim();
+    let label = emoji ? `стикер ${emoji}` : "стикер";
+    if (!fileId) {
+      const setName = String(input?.setName ?? "").trim();
+      if (!setName) throw new Error("нужен sticker (file_id) или setName (+ emoji или index)");
+      const pack = await this.getStickerPack(setName);
+      let items: Array<{ s: any; idx: number }> = pack.stickers.map((s: any, i: number) => ({ s, idx: i + 1 }));
+      if (emoji) {
+        const q = emojiBase(emoji);
+        items = items.filter((x) => emojiBase(String(x.s?.emoji ?? "")) === q);
+        if (items.length === 0) {
+          const avail = [...new Set(pack.stickers.map((s: any) => s.emoji).filter(Boolean))].slice(0, 40).join(" ");
+          throw new Error(`В паке ${pack.name} нет стикера с эмодзи ${emoji}. Есть: ${avail}`);
+        }
+      }
+      const idx =
+        input?.index !== undefined && Number.isFinite(Number(input.index)) && Number(input.index) > 0
+          ? Math.floor(Number(input.index))
+          : 1;
+      const pick = items[idx - 1];
+      if (!pick) {
+        throw new Error(`В паке ${pack.name} нет стикера №${idx}${emoji ? ` с эмодзи ${emoji}` : ""} (вариантов: ${items.length})`);
+      }
+      fileId = pick.s.file_id;
+      if (!emoji && pick.s.emoji) emoji = String(pick.s.emoji);
+      label = emoji ? `стикер ${emoji}` : `стикер ${pack.name}#${pick.idx}`;
+    }
+    const turn = this.activeTurn();
+    if (turn) turn.explicit = true;
+    const results: string[] = [];
+    for (const t of targets) {
+      try {
+        const threadId = this.threadFor(t, input?.thread);
+        const sent = await this.api.sendSticker(t.chatId, { fileId }, threadId, input?.replyTo);
+        this.appendOutbound(t.chatId, sent.message_id, `[${label}]`, { threadId, replyTo: input?.replyTo });
+        if (turn) turn.sent.push({ chatId: t.chatId, text: `[${label}]` });
+        results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
+      } catch (e) {
+        results.push(`${t.alias} — ошибка: ${describeError(e)}`);
+      }
+    }
+    return `Отправлено (${label}): ${results.join("; ")}`;
   }
 
   /** Edit an outbound message sent by the bot (Markdown supported). */

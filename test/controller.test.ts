@@ -43,6 +43,18 @@ function makeHarness() {
     getMe: async () => ({ id: 777, username: "mybot" }),
     call: async (method: string, params: any) => {
       botCalls.push({ method, params });
+      if (method === "getStickerSet") {
+        return {
+          name: params?.name ?? "meme_pack",
+          title: "Meme Pack",
+          sticker_type: "regular",
+          stickers: [
+            { file_id: "stk1", file_unique_id: "u1", type: "regular", emoji: "😂", is_animated: false, is_video: false },
+            { file_id: "stk2", file_unique_id: "u2", type: "regular", emoji: "😂", is_animated: false, is_video: true },
+            { file_id: "stk3", file_unique_id: "u3", type: "regular", emoji: "🎉", is_animated: true, is_video: false },
+          ],
+        };
+      }
       return [];
     },
     sendMessage: async (chatId: number, text: string, opts: any = {}) => {
@@ -77,6 +89,10 @@ function makeHarness() {
     sendMediaGroup: async (chatId: number, items: any[], threadId?: number) => {
       media.push({ kind: "album", chatId, items, threadId });
       return items.map(() => ({ message_id: ++nextMsgId }));
+    },
+    sendSticker: async (chatId: number, spec: any, threadId?: number, replyTo?: number) => {
+      media.push({ kind: "sticker", chatId, spec, threadId, replyTo });
+      return { message_id: ++nextMsgId };
     },
     setReaction: async (chatId: number, messageId: number, emoji: string) => {
       reactions.push({ chatId, messageId, emoji });
@@ -1316,6 +1332,91 @@ test("setupBotInfo: setMyCommands/getMe errors are logged but do not throw", asy
       throw new Error("telegram down");
     };
     await h.agent.setupBotInfo(); // must not throw
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_send_file: .webp/.tgs/.webm or sticker=true sends via sendSticker", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 400, "мем"));
+    const webp = join(tmpdir(), `tg-meme-${process.pid}.webp`);
+    writeFileSync(webp, Buffer.from([1, 2, 3]));
+    try {
+      const res = await h.agent.toolSendFile({ to: "origin", path: webp, caption: "ignored", thread: 3, replyTo: 400 });
+      assert.match(res, /message_id=/);
+      const stickerCall = h.media.find((m) => m.kind === "sticker")!;
+      assert.ok(stickerCall, "sendSticker must be called");
+      assert.equal(stickerCall.chatId, -100);
+      assert.equal(stickerCall.spec.filename, `tg-meme-${process.pid}.webp`);
+      assert.equal(stickerCall.threadId, 3);
+      assert.equal(stickerCall.replyTo, 400);
+      const out = h.archive.read({ chatId: -100, limit: 100 }).find((m) => m.direction === "out");
+      assert.match(out!.text!, /\[sticker tg-meme-\d+\.webp\]/);
+    } finally {
+      rmSync(webp, { force: true });
+    }
+    // explicit sticker=true for a non-sticker extension
+    const bin = join(tmpdir(), `tg-stk-${process.pid}.bin`);
+    writeFileSync(bin, Buffer.from([4, 5]));
+    try {
+      await h.agent.toolSendFile({ to: "origin", path: bin, sticker: true });
+      assert.equal(h.media.filter((m) => m.kind === "sticker").length, 2);
+    } finally {
+      rmSync(bin, { force: true });
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_stickers / telegram_sticker: cached pack listing and sending by emoji/index/file_id", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 401, "стикерпак"));
+    const list = await h.agent.toolStickers({ name: "meme_pack" });
+    assert.match(list, /Пак meme_pack — Meme Pack \(regular\), всего 3/);
+    assert.match(list, /1\. 😂 — stk1 \(regular\)/);
+    assert.match(list, /2\. 😂 — stk2 \(regular \(video\)\)/);
+    assert.match(list, /3\. 🎉 — stk3 \(regular \(animated\)\)/);
+    const setCalls = () => h.botCalls.filter((c) => c.method === "getStickerSet").length;
+    assert.equal(setCalls(), 1);
+    // cached: no second getStickerSet
+    await h.agent.toolStickers({ name: "meme_pack" });
+    assert.equal(setCalls(), 1);
+    // emoji filter
+    const filtered = await h.agent.toolStickers({ name: "meme_pack", emoji: "😂" });
+    assert.match(filtered, /совпадений по 😂: 2/);
+    assert.ok(!filtered.includes("stk3"));
+    // refresh bypasses cache
+    await h.agent.toolStickers({ name: "meme_pack", refresh: true });
+    assert.equal(setCalls(), 2);
+    // cached pack summary without name
+    const summary = await h.agent.toolStickers({});
+    assert.match(summary, /meme_pack — Meme Pack/);
+    assert.match(summary, /😂/);
+    assert.match(summary, /🎉/);
+
+    // send by setName + emoji (first match)
+    const r1 = await h.agent.toolSticker({ to: "origin", setName: "meme_pack", emoji: "😂" });
+    assert.match(r1, /стикер 😂.*message_id=/);
+    assert.equal(h.media.filter((m) => m.kind === "sticker").at(-1).spec.fileId, "stk1");
+    // second match of the same emoji
+    await h.agent.toolSticker({ to: "origin", setName: "meme_pack", emoji: "😂", index: 2 });
+    assert.equal(h.media.filter((m) => m.kind === "sticker").at(-1).spec.fileId, "stk2");
+    // by emoji only
+    await h.agent.toolSticker({ to: "origin", setName: "meme_pack", emoji: "🎉" });
+    assert.equal(h.media.filter((m) => m.kind === "sticker").at(-1).spec.fileId, "stk3");
+    // by explicit file_id with thread/reply
+    await h.agent.toolSticker({ to: "origin", sticker: "stk3", thread: 7, replyTo: 401 });
+    const last = h.media.filter((m) => m.kind === "sticker").at(-1)!;
+    assert.equal(last.spec.fileId, "stk3");
+    assert.equal(last.threadId, 7);
+    assert.equal(last.replyTo, 401);
+    assert.ok(h.archive.read({ chatId: -100, limit: 100 }).some((m) => m.text === "[стикер 🎉]"));
+    await assert.rejects(() => h.agent.toolSticker({ to: "origin", setName: "meme_pack", emoji: "🐱" }), /нет стикера/);
+    await assert.rejects(() => h.agent.toolSticker({ to: "origin" }), /нужен sticker/);
   } finally {
     h.cleanup();
   }

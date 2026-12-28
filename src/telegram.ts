@@ -132,6 +132,7 @@ export class TelegramApi {
     if (params.parse_mode) form.set("parse_mode", params.parse_mode);
     if (params.message_thread_id) form.set("message_thread_id", params.message_thread_id);
     if (params.reply_to_message_id) form.set("reply_to_message_id", params.reply_to_message_id);
+    if (params.allow_sending_without_reply) form.set("allow_sending_without_reply", params.allow_sending_without_reply);
     form.set(field, new Blob([bytes as any]), filename);
     const res = await this.fetchImpl(this.url(method), { method: "POST", body: form });
     const body = (await res.json()) as TgResponse<T>;
@@ -163,6 +164,30 @@ export class TelegramApi {
       ...(caption ? { caption, parse_mode: "HTML" } : {}),
       ...(threadId ? { message_thread_id: String(threadId) } : {}),
       ...(replyTo ? { reply_to_message_id: String(replyTo) } : {}),
+    });
+  }
+
+  /** Send a sticker by file_id (from a sticker pack) or upload a local .webp/.tgs/.webm sticker file. */
+  sendSticker(
+    chatId: number,
+    spec: { fileId: string } | { filename: string; bytes: Uint8Array },
+    threadId?: number,
+    replyTo?: number,
+  ) {
+    if ("fileId" in spec) {
+      return this.call<TgMessage>("sendSticker", {
+        chat_id: chatId,
+        sticker: spec.fileId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        ...(replyTo ? { reply_to_message_id: replyTo, allow_sending_without_reply: true } : {}),
+      });
+    }
+    return this.callMultipart<TgMessage>("sendSticker", "sticker", spec.filename, spec.bytes, {
+      chat_id: String(chatId),
+      ...(threadId ? { message_thread_id: String(threadId) } : {}),
+      ...(replyTo
+        ? { reply_to_message_id: String(replyTo), allow_sending_without_reply: "true" }
+        : {}),
     });
   }
 
