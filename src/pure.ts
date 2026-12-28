@@ -787,6 +787,10 @@ export function formatHistoryLine(m: ArchivedMsg): string {
   if (m.direction === "ask") {
     return `${ts} #${m.messageId}${topic} ${who} ask: ${(m.text ?? "").trim() || "[empty]"}`;
   }
+  if (m.direction === "pin" || m.direction === "unpin") {
+    const body = (m.text ?? "").trim();
+    return `${ts} #${m.messageId}${topic} ${who} ${m.direction === "pin" ? "pinned" : "unpinned"}${body ? `: ${body}` : ""}`;
+  }
   const body = m.text?.trim() || (m.media ? `[${m.media}]` : "[empty]");
   return `${ts} #${m.messageId}${topic} ${who}${fwd}: ${body}`;
 }

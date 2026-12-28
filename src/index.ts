@@ -280,6 +280,70 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "pin",
+        description:
+          "Pin a message in an approved chat (pinChatMessage). silent=true passes disable_notification. " +
+          'Default chat: origin (requires messageId); optional thread is stored in archive metadata.',
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            to: { type: "string", description: "Alias for chat" },
+            messageId: { type: "number", description: "Telegram message_id to pin" },
+            silent: { type: "boolean", description: "Pin without notification (disable_notification=true)" },
+            thread: { type: "number", description: "Optional forum topic for archive metadata" },
+          },
+          required: ["messageId"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolPin(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "unpin",
+        description:
+          "Unpin a message in an approved chat (unpinChatMessage). Omit messageId to unpin the most recent pinned message. " +
+          'Default chat: origin; optional thread is stored in archive metadata.',
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            to: { type: "string", description: "Alias for chat" },
+            messageId: { type: "number", description: "Optional Telegram message_id to unpin" },
+            silent: { type: "boolean", description: "Accepted for symmetry (Telegram unpin has no notification)" },
+            thread: { type: "number", description: "Optional forum topic for archive metadata" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolUnpin(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "forward",
+        description:
+          "Forward a message between approved chats via forwardMessage. from is the source chat (default origin), " +
+          "to/chat is the destination (default origin); messageId is required; optional thread sets the destination " +
+          "forum topic (message_thread_id). The forwarded copy is archived in the destination chat.",
+        input: {
+          type: "object",
+          properties: {
+            messageId: { type: "number", description: "Source Telegram message_id to forward" },
+            from: { type: "string", description: "Source chat alias or chat_id (default origin)" },
+            fromChat: { type: "string", description: "Alias for from" },
+            to: { type: "string", description: "Destination chat alias or chat_id (default origin)" },
+            chat: { type: "string", description: "Alias for to" },
+            thread: { type: "number", description: "Destination forum topic (message_thread_id)" },
+          },
+          required: ["messageId"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolForward(input ?? {}) }),
+      });
+
+      editor.add({
         name: "ask",
         description:
           "Ask the user a question with inline buttons in an approved chat and wait for the answer. " +

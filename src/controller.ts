@@ -2873,6 +2873,128 @@ export class TgAgent {
       : `Реакция снята с сообщения ${messageId} в ${target.alias}.`;
   }
 
+  /** Pin a message in an approved chat (pinChatMessage; silent -> disable_notification). */
+  async toolPin(input: {
+    chat?: string;
+    to?: string;
+    messageId?: number;
+    silent?: boolean;
+    thread?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const target = this.resolveHistoryChat(input?.to ?? input?.chat);
+    const threadId =
+      input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) && Number(input.thread) > 0
+        ? Number(input.thread)
+        : undefined;
+    const silent = input?.silent === true;
+    try {
+      const res = await this.withChatMigration(target.chatId, (id) =>
+        this.api.pinChatMessage(id, messageId, silent),
+      );
+      target.chatId = res.chatId;
+    } catch (e) {
+      throw new Error(
+        `Не удалось закрепить сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}`,
+      );
+    }
+    this.archive.append({
+      chatId: target.chatId,
+      messageId,
+      ts: Date.now(),
+      direction: "pin",
+      ...(threadId ? { threadId } : {}),
+    });
+    return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) закреплено${silent ? " тихо" : ""}.`;
+  }
+
+  /** Unpin a message (or the most recent pinned message when messageId is omitted). */
+  async toolUnpin(input: {
+    chat?: string;
+    to?: string;
+    messageId?: number;
+    silent?: boolean;
+    thread?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const messageIdRaw = input?.messageId;
+    const messageId =
+      messageIdRaw !== undefined && messageIdRaw !== null && Number.isFinite(Number(messageIdRaw)) && Number(messageIdRaw) > 0
+        ? Math.floor(Number(messageIdRaw))
+        : undefined;
+    const target = this.resolveHistoryChat(input?.to ?? input?.chat);
+    const threadId =
+      input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) && Number(input.thread) > 0
+        ? Number(input.thread)
+        : undefined;
+    try {
+      const res = await this.withChatMigration(target.chatId, (id) =>
+        this.api.unpinChatMessage(id, messageId),
+      );
+      target.chatId = res.chatId;
+    } catch (e) {
+      throw new Error(
+        `Не удалось открепить ${messageId !== undefined ? `сообщение ${messageId}` : "закреплённое сообщение"} в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}`,
+      );
+    }
+    this.archive.append({
+      chatId: target.chatId,
+      messageId: messageId ?? 0,
+      ts: Date.now(),
+      direction: "unpin",
+      ...(threadId ? { threadId } : {}),
+    });
+    return messageId !== undefined
+      ? `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) откреплено.`
+      : `Закреплённое сообщение в ${target.alias} (chat_id ${target.chatId}) откреплено.`;
+  }
+
+  /** Forward an archived/known message from one approved chat to another (optional target forum topic). */
+  async toolForward(input: {
+    messageId?: number;
+    from?: string;
+    fromChat?: string;
+    to?: string;
+    chat?: string;
+    thread?: number;
+  } = {}): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const source = this.resolveHistoryChat(input?.from ?? input?.fromChat);
+    const dest = this.resolveTargets(input?.to ?? input?.chat ?? "origin")[0];
+    const threadId = this.threadFor(dest, input?.thread);
+    let sentRes;
+    try {
+      sentRes = await this.withChatMigration(dest.chatId, (id) =>
+        this.api.forwardMessage(id, source.chatId, messageId, threadId),
+      );
+      dest.chatId = sentRes.chatId;
+    } catch (e) {
+      throw new Error(
+        `Не удалось переслать сообщение ${messageId} из ${source.alias} (chat_id ${source.chatId}) в ${dest.alias} (chat_id ${dest.chatId}): ${describeError(e)}`,
+      );
+    }
+    const sent = sentRes.result;
+    const srcTarget = this.archive.window({ chatId: source.chatId, messageId, before: 0, after: 0 }).target;
+    const srcText = (srcTarget?.text ?? "").trim();
+    const archiveText = `[forward ${source.alias} #${messageId}]${srcText ? ` ${srcText}` : ""}`;
+    this.archive.append({
+      chatId: dest.chatId,
+      messageId: sent.message_id,
+      ts: Date.now(),
+      direction: "out",
+      text: archiveText,
+      forwardFrom: source.alias,
+      ...(threadId ? { threadId } : {}),
+    });
+    const turn = this.activeTurn();
+    if (turn) turn.explicit = true;
+    return `Сообщение ${messageId} переслано из ${source.alias} (chat_id ${source.chatId}) в ${dest.alias} (chat_id ${dest.chatId}) message_id=${sent.message_id}${threadId ? ` thread_id=${threadId}` : ""}.`;
+  }
+
   /** Ask the user a question with inline buttons; wait for one/multiple callbacks or timeout. */
   async toolAsk(input: {
     text?: string;

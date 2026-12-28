@@ -42,6 +42,9 @@ function makeHarness() {
   const reactions: Array<{ chatId: number; messageId: number; emoji: string }> = [];
   const media: any[] = [];
   const chatActions: any[] = [];
+  const pins: any[] = [];
+  const unpins: any[] = [];
+  const forwards: any[] = [];
   const botCalls: Array<{ method: string; params: any }> = [];
   let nextMsgId = 1000;
   const api: any = {
@@ -96,6 +99,18 @@ function makeHarness() {
     sendMediaGroup: async (chatId: number, items: any[], threadId?: number) => {
       media.push({ kind: "album", chatId, items, threadId });
       return items.map(() => ({ message_id: ++nextMsgId }));
+    },
+    pinChatMessage: async (chatId: number, messageId: number, silent?: boolean) => {
+      pins.push({ chatId, messageId, silent });
+      return true;
+    },
+    unpinChatMessage: async (chatId: number, messageId?: number) => {
+      unpins.push({ chatId, messageId });
+      return true;
+    },
+    forwardMessage: async (toChatId: number, fromChatId: number, messageId: number, threadId?: number) => {
+      forwards.push({ toChatId, fromChatId, messageId, threadId });
+      return { message_id: ++nextMsgId };
     },
     sendSticker: async (chatId: number, spec: any, threadId?: number, replyTo?: number) => {
       media.push({ kind: "sticker", chatId, spec, threadId, replyTo });
@@ -192,7 +207,7 @@ function makeHarness() {
     ...extra,
   });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { agent, ctx, cfg, api, sent, edits, editKeyboards, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, knownSessions, interrupts, switches, archive, msg, cleanup };
+  return { agent, ctx, cfg, api, sent, edits, editKeyboards, deleted, callbacks, pins, unpins, forwards, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, knownSessions, interrupts, switches, archive, msg, cleanup };
 }
 
 test("approved chat message triggers one session; replies go only through tools", async () => {
@@ -2968,6 +2983,100 @@ test("tool errors expose the unified Telegram error contract", async () => {
     assert.match(res, /ошибка: sendMessage: 403 Forbidden/);
     assert.match(res, /code: 403/);
     assert.match(res, /hint: .*прав/i);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_pin/unpin call Bot API, honor silent/thread, archive events, and surface formatted errors", async () => {
+  const h = makeHarness();
+  try {
+    const resPin = await h.agent.toolPin({ chat: "work", messageId: 500, silent: true, thread: 77 });
+    assert.match(resPin, /Сообщение 500 в work \(chat_id -100\) закреплено тихо\./);
+    assert.deepEqual(h.pins.at(-1), { chatId: -100, messageId: 500, silent: true });
+
+    const resPin2 = await h.agent.toolPin({ to: "me", messageId: 501 });
+    assert.match(resPin2, /закреплено\./);
+    assert.deepEqual(h.pins.at(-1), { chatId: 200, messageId: 501, silent: false });
+
+    const resUnpin = await h.agent.toolUnpin({ chat: "work", messageId: 500, thread: 77 });
+    assert.match(resUnpin, /Сообщение 500 в work .* откреплено\./);
+    assert.deepEqual(h.unpins.at(-1), { chatId: -100, messageId: 500 });
+    const resUnpinAll = await h.agent.toolUnpin({ chat: "me" });
+    assert.match(resUnpinAll, /Закреплённое сообщение в me .* откреплено\./);
+    assert.deepEqual(h.unpins.at(-1), { chatId: 200, messageId: undefined });
+
+    const hist = h.archive.read({ chatId: -100, limit: 100 });
+    const pinEv = hist.find((m) => m.direction === "pin" && m.messageId === 500)!;
+    assert.ok(pinEv);
+    assert.equal(pinEv.threadId, 77);
+    assert.ok(hist.some((m) => m.direction === "unpin" && m.messageId === 500));
+    const meHist = h.archive.read({ chatId: 200, limit: 100 });
+    assert.ok(meHist.some((m) => m.direction === "unpin" && m.messageId === 0));
+    const textHist = String(await h.agent.toolHistory({ chat: "work" }));
+    assert.match(textHist, /#500.*agent pinned/);
+
+    await assert.rejects(() => h.agent.toolPin({ chat: "work" } as any), /messageId is required/);
+    h.api.pinChatMessage = async () => {
+      throw new TelegramError("pinChatMessage", { ok: false, error_code: 403, description: "Forbidden: not enough rights" });
+    };
+    await assert.rejects(
+      () => h.agent.toolPin({ chat: "work", messageId: 502 }),
+      (e: any) => {
+        assert.match(e.message, /Не удалось закрепить сообщение 502/);
+        assert.match(e.message, /code: 403/);
+        assert.match(e.message, /hint: .*прав/i);
+        return true;
+      },
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_forward forwards between chats, passes destination topic, and archives the copy", async () => {
+  const h = makeHarness();
+  try {
+    h.archive.append({
+      chatId: -100,
+      messageId: 50,
+      ts: 1000,
+      direction: "in",
+      userId: 7,
+      userName: "Vasya",
+      text: "исходный текст для пересылки",
+    });
+    const res = await h.agent.toolForward({ from: "work", to: "me", messageId: 50, thread: 9 });
+    assert.match(res, /Сообщение 50 переслано из work \(chat_id -100\) в me \(chat_id 200\) message_id=\d+ thread_id=9\./);
+    assert.deepEqual(h.forwards.at(-1), { toChatId: 200, fromChatId: -100, messageId: 50, threadId: 9 });
+    const sentId = Number(res.match(/message_id=(\d+)/)![1]);
+    const destHist = h.archive.read({ chatId: 200, limit: 100 });
+    const fwd = destHist.find((m) => m.messageId === sentId && m.direction === "out")!;
+    assert.ok(fwd, "forward archived in destination");
+    assert.match(fwd.text ?? "", /\[forward work #50\] исходный текст для пересылки/);
+    assert.equal(fwd.forwardFrom, "work");
+    assert.equal(fwd.threadId, 9);
+    assert.match(String(await h.agent.toolSearch({ query: "исходный текст", chat: "me" })), /#\d+/);
+
+    // chat is accepted as destination alias; default thread is undefined
+    const res2 = await h.agent.toolForward({ from: "work", chat: "me", messageId: 51 });
+    assert.match(res2, /переслано из work .* в me /);
+    assert.equal(h.forwards.at(-1)!.messageId, 51);
+    assert.equal(h.forwards.at(-1)!.threadId, undefined);
+
+    await assert.rejects(() => h.agent.toolForward({ from: "work", to: "me" } as any), /messageId is required/);
+    h.api.forwardMessage = async () => {
+      throw new TelegramError("forwardMessage", { ok: false, error_code: 400, description: "Bad Request: message to forward not found" });
+    };
+    await assert.rejects(
+      () => h.agent.toolForward({ from: "work", to: "me", messageId: 999 }),
+      (e: any) => {
+        assert.match(e.message, /Не удалось переслать сообщение 999/);
+        assert.match(e.message, /code: 400/);
+        assert.match(e.message, /hint: .*параметр/i);
+        return true;
+      },
+    );
   } finally {
     h.cleanup();
   }

@@ -245,7 +245,7 @@ export class TelegramPacer {
 }
 
 function outboundPacingChatId(method: string, params: Record<string, unknown>): number | undefined {
-  if (!/^send[A-Z]/.test(method) || method === "sendChatAction") return undefined;
+  if ((!/^send[A-Z]/.test(method) && method !== "forwardMessage") || method === "sendChatAction") return undefined;
   const raw = params.chat_id;
   if (raw === undefined || raw === null) return undefined;
   const chatId = Number(raw);
@@ -556,6 +556,31 @@ export class TelegramApi {
   deleteMessage(chatId: number, messageId: number) {
     return this.call("deleteMessage", { chat_id: chatId, message_id: messageId });
   }
+  pinChatMessage(chatId: number, messageId: number, silent = false) {
+    return this.call<boolean>("pinChatMessage", {
+      chat_id: chatId,
+      message_id: messageId,
+      ...(silent ? { disable_notification: true } : {}),
+    });
+  }
+
+  unpinChatMessage(chatId: number, messageId?: number) {
+    return this.call<boolean>("unpinChatMessage", {
+      chat_id: chatId,
+      ...(messageId ? { message_id: messageId } : {}),
+    });
+  }
+
+  forwardMessage(toChatId: number, fromChatId: number, messageId: number, threadId?: number) {
+    return this.call<TgMessage>("forwardMessage", {
+      chat_id: toChatId,
+      from_chat_id: fromChatId,
+      message_id: messageId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+    });
+  }
+
+
 
   answerCallbackQuery(id: string, text?: string) {
     return this.call("answerCallbackQuery", { callback_query_id: id, ...(text ? { text } : {}) });
