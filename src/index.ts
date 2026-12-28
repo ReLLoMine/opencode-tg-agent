@@ -30,6 +30,24 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "commands",
+        description:
+          'Inspect or update the Telegram bot command menu without restarting the plugin. ' +
+          'action "get" (default) calls getMyCommands and lists the current menu; ' +
+          'action "set" calls setMyCommands with the menu defined in code (BOT_COMMANDS: start, help, new, sessions, resume, chats, pending, Russian descriptions). ' +
+          'Returns the resulting commands with descriptions.',
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["get", "set"], description: 'get = getMyCommands (default), set = setMyCommands from BOT_COMMANDS' },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolCommands(input ?? {}) }),
+      });
+
+      editor.add({
         name: "status",
         description:
           "Show runtime diagnostics of the Telegram agent: current session id, approved chats, lease/poller health " +

@@ -44,6 +44,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   - `telegram_status()` — диагностика: текущая сессия, одобренные чаты, lease/poller
     (owner, возраст, TTL, heartbeat), offset, активные ходы и очередь, размер архива и
     медиа-каталога, бот (`getMe`) и ключевые опции;
+  - `telegram_commands({action?})` — меню команд бота без перезапуска: `action: "get"`
+    (по умолчанию) вызывает `getMyCommands` и показывает текущий список; `action: "set"`
+    вызывает `setMyCommands` с меню из кода (`BOT_COMMANDS`: `start`, `help`, `new`,
+    `sessions`, `resume`, `chats`, `pending`, русские описания);
   - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
     `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
     (✍ при `pass`, 😢 при ошибке).

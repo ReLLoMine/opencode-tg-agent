@@ -1829,6 +1829,27 @@ export class TgAgent {
     return lines.join("\n");
   }
 
+  /** Inspect/update the Telegram bot command menu (getMyCommands / setMyCommands from BOT_COMMANDS). */
+  async toolCommands(input: { action?: string } = {}): Promise<string> {
+    const action = String(input?.action ?? "get").trim().toLowerCase();
+    if (action !== "get" && action !== "set") {
+      throw new Error('action must be "get" (getMyCommands) or "set" (setMyCommands from BOT_COMMANDS)');
+    }
+    if (action === "set") {
+      const commands = BOT_COMMANDS.map((c) => ({ ...c }));
+      await this.api.call("setMyCommands", { commands });
+      const lines = commands.map((c) => `• /${c.command} — ${c.description}`);
+      return `Меню команд обновлено (setMyCommands, ${commands.length}):\n${lines.join("\n")}`;
+    }
+    const res = await this.api.call("getMyCommands", {});
+    const list = Array.isArray(res)
+      ? res.map((c: any) => ({ command: String(c?.command ?? ""), description: String(c?.description ?? "") }))
+      : [];
+    if (list.length === 0) return "Меню команд (getMyCommands): пусто.";
+    const lines = list.map((c) => `• /${c.command} — ${c.description}`);
+    return `Меню команд (getMyCommands, ${list.length}):\n${lines.join("\n")}`;
+  }
+
   async toolChats(): Promise<string> {
     await this.refreshState();
     const list = this.approvedChats();

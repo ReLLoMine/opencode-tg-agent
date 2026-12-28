@@ -1789,3 +1789,50 @@ test("telegram_status survives getMe failure and stale/foreign lease", async () 
     h.cleanup();
   }
 });
+
+test("telegram_commands: get calls getMyCommands; set re-registers BOT_COMMANDS via setMyCommands; bad action errors", async () => {
+  const h = makeHarness();
+  try {
+    const origCall = h.api.call;
+    h.api.call = async (method: string, params: any) => {
+      if (method === "getMyCommands") {
+        h.botCalls.push({ method, params });
+        return [
+          { command: "start", description: "Запустить бота" },
+          { command: "old", description: "Old command" },
+        ];
+      }
+      return origCall(method, params);
+    };
+    const got = await h.agent.toolCommands({});
+    assert.match(got, /Меню команд \(getMyCommands, 2\):/);
+    assert.match(got, /• \/start — Запустить бота/);
+    assert.match(got, /• \/old — Old command/);
+    assert.equal(h.botCalls.filter((c) => c.method === "getMyCommands").length, 1);
+
+    const set = await h.agent.toolCommands({ action: "set" });
+    assert.match(set, /Меню команд обновлено \(setMyCommands, 7\):/);
+    assert.match(set, /• \/new — Пересоздать сессию агента/);
+    const setCall = h.botCalls.find((c) => c.method === "setMyCommands");
+    assert.ok(setCall);
+    assert.deepEqual(
+      (setCall!.params.commands as any[]).map((c) => c.command),
+      ["start", "help", "new", "sessions", "resume", "chats", "pending"],
+    );
+    const upper = await h.agent.toolCommands({ action: "GET" });
+    assert.match(upper, /getMyCommands/);
+    await assert.rejects(() => h.agent.toolCommands({ action: "delete" }), /action must be/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_commands: empty getMyCommands menu is reported", async () => {
+  const h = makeHarness();
+  try {
+    const res = await h.agent.toolCommands({ action: "get" });
+    assert.match(res, /Меню команд \(getMyCommands\): пусто\./);
+  } finally {
+    h.cleanup();
+  }
+});
