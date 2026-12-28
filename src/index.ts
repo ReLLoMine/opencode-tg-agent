@@ -122,6 +122,29 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "reaction",
+        description:
+          "Set or remove a Telegram reaction on a message (default chat: origin). Use it instead of a text reply for a funny meme, " +
+          "acknowledgement, etc: e.g. emoji 😂 / 🎉 / 👍 and then telegram_pass() (or just end the turn) to stay silent. " +
+          "messageId is required; emoji is one emoji, or empty string to remove the reaction. The reaction is preserved from " +
+          "automatic status cleanup (finishTurn/stop). Logged to archive as a reaction event.",
+        input: {
+          type: "object",
+          properties: {
+            emoji: { type: "string", description: "Single emoji to set, or empty string to remove the reaction" },
+            messageId: { type: "number", description: "Telegram message_id to react to" },
+            chat: { type: "string", description: "Alias or chat_id (default: origin)" },
+            to: { type: "string", description: "Alias or chat_id (alias for chat; default origin)" },
+            thread: { type: "number", description: "Optional forum topic id for archive metadata" },
+          },
+          required: ["emoji", "messageId"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolReaction(input ?? {}) }),
+      });
+
+      editor.add({
         name: "pass",
         description:
           "Explicitly choose not to answer in this turn (stay silent). Use when the message is not addressed to " +

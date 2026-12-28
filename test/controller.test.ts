@@ -37,8 +37,14 @@ function makeHarness() {
   const reactions: Array<{ chatId: number; messageId: number; emoji: string }> = [];
   const media: any[] = [];
   const chatActions: any[] = [];
+  const botCalls: Array<{ method: string; params: any }> = [];
   let nextMsgId = 1000;
   const api: any = {
+    getMe: async () => ({ id: 777, username: "mybot" }),
+    call: async (method: string, params: any) => {
+      botCalls.push({ method, params });
+      return [];
+    },
     sendMessage: async (chatId: number, text: string, opts: any = {}) => {
       sent.push({ chatId, text, opts });
       return { message_id: ++nextMsgId };
@@ -150,7 +156,7 @@ function makeHarness() {
     ...extra,
   });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, prompts, permReplies, formReplies, synthetics, archive, msg, cleanup };
+  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, archive, msg, cleanup };
 }
 
 test("approved chat message triggers one session; replies go only through tools", async () => {
@@ -1221,6 +1227,95 @@ test("passReactionEmoji option is configurable (and timer checks the configured 
     assert.deepEqual(forMsg(), ["👀", "🔥"]);
     await new Promise((r) => setTimeout(r, 60));
     assert.deepEqual(forMsg(), ["👀", "🔥", ""]); // only the configured reaction is auto-cleared
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_reaction sets reaction, survives finish/pass/stop, logged as agent reaction", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 300, "смешной мем"));
+    const res = await h.agent.toolReaction({ emoji: "😂", messageId: 300 });
+    assert.match(res, /😂.*300.*work/);
+    // agent chooses silence: pass must not overwrite the reaction with pass emoji or clear it
+    h.agent.toolPass();
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const forMsg = (chatId: number, messageId: number) =>
+      h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
+    assert.deepEqual(forMsg(-100, 300), ["👀", "😂"]); // no auto ✍ / "" after
+    const hist = h.archive.read({ chatId: -100 });
+    const ev = hist.find((m) => m.direction === "reaction" && m.messageId === 300 && m.userName === "agent");
+    assert.ok(ev, "agent reaction event archived");
+    assert.deepEqual(ev!.reaction, { added: ["😂"], removed: ["👀"] });
+    const lines = await h.agent.toolHistory({ chat: "work" });
+    assert.match(lines, /#300 agent reaction: \+😂/);
+    const found = await h.agent.toolSearch({ query: "agent reaction" });
+    assert.match(found, /#300/);
+
+    // reaction on a message in another chat survives plugin stop/reload cleanup
+    await h.agent.toolReaction({ emoji: "🔥", chat: "me", messageId: 500 });
+    await h.agent.stop();
+    assert.deepEqual(forMsg(200, 500), ["🔥"]); // no trailing "" clearing agent reaction
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_reaction with empty emoji removes reaction; validates single emoji", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 301, "ещё мем"));
+    await h.agent.toolReaction({ emoji: "🎉", messageId: 301 });
+    const res = await h.agent.toolReaction({ emoji: "", messageId: 301 });
+    assert.match(res, /снята/);
+    const react = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 301).map((r) => r.emoji);
+    assert.deepEqual(react.slice(0, 3), ["👀", "🎉", ""]);
+    const evs = h.archive
+      .read({ chatId: -100, limit: 100 })
+      .filter((m) => m.direction === "reaction" && m.messageId === 301 && m.userName === "agent");
+    assert.equal(evs.length, 2);
+    assert.deepEqual(evs[0].reaction, { added: ["🎉"], removed: ["👀"] });
+    assert.deepEqual(evs[1].reaction, { added: [], removed: ["🎉"] });
+    await assert.rejects(() => h.agent.toolReaction({ emoji: "a b", messageId: 301 }), /single emoji/);
+    await assert.rejects(() => h.agent.toolReaction({ emoji: "😂" } as any), /messageId is required/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("setupBotInfo registers bot command menu via setMyCommands with Russian descriptions", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.setupBotInfo();
+    assert.equal(h.agent.botId, 777);
+    assert.equal(h.agent.botUsername, "mybot");
+    const call = h.botCalls.find((c) => c.method === "setMyCommands");
+    assert.ok(call, "setMyCommands must be called after getMe");
+    const cmds = call!.params.commands as Array<{ command: string; description: string }>;
+    assert.deepEqual(cmds.map((c) => c.command), ["start", "help", "new", "chats", "pending"]);
+    assert.equal(cmds.find((c) => c.command === "new")!.description, "Пересоздать сессию агента");
+    assert.equal(cmds.find((c) => c.command === "chats")!.description, "Список одобренных чатов");
+    assert.equal(cmds.find((c) => c.command === "pending")!.description, "Заявки на доступ");
+    assert.equal(cmds.find((c) => c.command === "help")!.description, "Справка по командам");
+    assert.equal(cmds.find((c) => c.command === "start")!.description, "Запустить бота");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("setupBotInfo: setMyCommands/getMe errors are logged but do not throw", async () => {
+  const h = makeHarness();
+  try {
+    h.api.call = async () => {
+      throw new Error("api down");
+    };
+    await h.agent.setupBotInfo(); // must not throw
+    assert.equal(h.agent.botUsername, "mybot");
+    h.api.getMe = async () => {
+      throw new Error("telegram down");
+    };
+    await h.agent.setupBotInfo(); // must not throw
   } finally {
     h.cleanup();
   }

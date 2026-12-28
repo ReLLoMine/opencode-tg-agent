@@ -5,6 +5,7 @@ import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
 import {
+  BOT_COMMANDS,
   approvePending,
   buildPromptText,
   chatKind,
@@ -98,6 +99,7 @@ export class TgAgent {
   private pollMeta = new Map<string, { chatId: number; messageId: number }>();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
   private currentReaction = new Map<string, string>();
+  private agentReactionKeys = new Set<string>();
   private reactionToken = 0;
   private timers: Array<ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>> = [];
   private stopped = false;
@@ -155,14 +157,25 @@ export class TgAgent {
     void this.eventLoop();
     void this.pollLoop();
     this.scheduleKeepAlive();
-    this.api
-      .getMe(this.aborter.signal)
-      .then((me) => {
-        this.botId = me.id;
-        this.botUsername = me.username;
-        this.log(`started as @${me.username ?? me.id}, chats=${Object.keys(this.access).length}`);
-      })
-      .catch((e) => this.warn(`getMe failed: ${describeError(e)}`));
+    void this.setupBotInfo();
+  }
+
+  /** getMe + register the bot command menu (setMyCommands); failures never break startup. */
+  async setupBotInfo(): Promise<void> {
+    try {
+      const me = await this.api.getMe(this.aborter.signal);
+      this.botId = me.id;
+      this.botUsername = me.username;
+      this.log(`started as @${me.username ?? me.id}, chats=${Object.keys(this.access).length}`);
+    } catch (e) {
+      this.warn(`getMe failed: ${describeError(e)}`);
+      return;
+    }
+    try {
+      await this.api.call("setMyCommands", { commands: BOT_COMMANDS.map((c) => ({ ...c })) });
+    } catch (e) {
+      this.warn(`setMyCommands failed: ${describeError(e)}`);
+    }
   }
 
   async stop(): Promise<void> {
@@ -216,6 +229,7 @@ export class TgAgent {
     };
     for (const [key, emoji] of this.currentReaction) {
       if (!emoji) continue;
+      if (this.agentReactionKeys.has(key)) continue; // agent-chosen reaction survives reload
       const [cid, mid] = key.split(":");
       const chatId = Number(cid);
       const messageId = Number(mid);
@@ -680,6 +694,7 @@ export class TgAgent {
     const rec = this.reactionTimers.get(key);
     if (!rec || rec.token !== token) return;
     this.reactionTimers.delete(key);
+    if (this.agentReactionKeys.has(key)) return;
     if (this.currentReaction.get(key) !== this.cfg.passReactionEmoji) return;
     this.currentReaction.set(key, "");
     await this.api.setReaction(chatId, messageId, "");
@@ -1113,7 +1128,11 @@ export class TgAgent {
         ? turn.reactionMessages
         : [{ chatId: turn.origin.chatId, messageId: turn.origin.messageId }];
       const finishReaction = async (emoji: string, ttl?: number) => {
-        for (const t of targets) await this.applyReaction(t.chatId, t.messageId, emoji, ttl);
+        for (const t of targets) {
+          // Never overwrite a reaction the agent explicitly set on this message via telegram_reaction.
+          if (this.agentReactionKeys.has(`${t.chatId}:${t.messageId}`)) continue;
+          await this.applyReaction(t.chatId, t.messageId, emoji, ttl);
+        }
       };
       if (kind === "ok") {
         // Outbound is tool-driven only: the model answers via telegram_send / telegram_send_file.
@@ -1624,6 +1643,53 @@ export class TgAgent {
       direction: "delete",
     });
     return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) удалено.`;
+  }
+
+  /** Set (or remove) a reaction on a message; agent-chosen reactions are protected from status cleanup. */
+  async toolReaction(input: {
+    emoji?: string;
+    messageId?: number;
+    chat?: string;
+    to?: string;
+    thread?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const raw = input?.emoji === undefined || input?.emoji === null ? "" : String(input.emoji);
+    const emoji = raw.trim();
+    if (emoji && (/\s/.test(emoji) || emoji.length > 32)) {
+      throw new Error("emoji: expected a single emoji (or empty string to remove the reaction)");
+    }
+    const chatArg = input?.chat && String(input.chat).trim() ? input.chat : (input?.to ?? input?.chat);
+    const target = this.resolveHistoryChat(chatArg);
+    const key = `${target.chatId}:${messageId}`;
+    const prev = this.currentReaction.get(key) ?? "";
+    await this.applyReaction(target.chatId, messageId, emoji);
+    if (emoji) this.agentReactionKeys.add(key);
+    else this.agentReactionKeys.delete(key);
+    const added = emoji && emoji !== prev ? [emoji] : [];
+    const removed = prev && prev !== emoji ? [prev] : [];
+    if (added.length > 0 || removed.length > 0) {
+      const summary = [added.length ? `+${added.join(" ")}` : "", removed.length ? `−${removed.join(" ")}` : ""]
+        .filter(Boolean)
+        .join(" ");
+      this.archive.append({
+        chatId: target.chatId,
+        messageId,
+        ts: Date.now(),
+        direction: "reaction",
+        userName: "agent",
+        text: summary,
+        reaction: { added, removed },
+        ...(input?.thread !== undefined && Number.isFinite(Number(input.thread)) && Number(input.thread) > 0
+          ? { threadId: Number(input.thread) }
+          : {}),
+      });
+    }
+    return emoji
+      ? `Реакция ${emoji} поставлена на сообщение ${messageId} в ${target.alias}.`
+      : `Реакция снята с сообщения ${messageId} в ${target.alias}.`;
   }
 
   toolPass(): string {

@@ -2,6 +2,15 @@ import type { Access, ArchivedMsg, FormField, Origin } from "./types.ts";
 
 export const MAX_MESSAGE_LEN = 4096;
 
+/** Bot command menu registered in Telegram via setMyCommands. */
+export const BOT_COMMANDS = [
+  { command: "start", description: "Запустить бота" },
+  { command: "help", description: "Справка по командам" },
+  { command: "new", description: "Пересоздать сессию агента" },
+  { command: "chats", description: "Список одобренных чатов" },
+  { command: "pending", description: "Заявки на доступ" },
+] as const;
+
 export function splitText(text: string, limit = MAX_MESSAGE_LEN): string[] {
   const trimmed = text.trim();
   if (!trimmed) return [];

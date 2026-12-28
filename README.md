@@ -73,7 +73,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 - **Исходящие инструменты**: `telegram_send` (Markdown, `replyTo`, `quote` — reply-цитата,
   `thread`), `telegram_send_file` (файл/фото/документ/gif, `voice: true` — голосовое,
   `files: [...]` — альбом 2–10 через `sendMediaGroup`), `telegram_edit`, `telegram_delete`,
-  `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
+  `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
+  сообщение; можно молча поставить 😂/🎉/👍 и вызвать `telegram_pass()`; реакция агента
+  защищена от автоочистки статусов `finishTurn`/`stop`, пишется в архив как `reaction` с
+  `userName: "agent"`), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
   `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
   (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
   (`agent edited: …`, `agent deleted`); typing-индикатор обновляется каждые `typingIntervalMs` (4 с) на длинных
@@ -200,6 +203,10 @@ ffmpeg, yt-dlp, whisper/TinyASR/rust/gcc) описаны в README того ре
 
 `/help`, `/start`, `/chats`, `/pending`, `/new` (пересоздать сессию для всех чатов).
 Остальное (включая неизвестные слэш-команды) уходит агенту как текст.
+При старте (после `getMe`) плагин регистрирует меню команд в Telegram через
+`setMyCommands` с русскими описаниями: `start` — «Запустить бота», `help` — «Справка по
+командам», `new` — «Пересоздать сессию агента», `chats` — «Список одобренных чатов»,
+`pending` — «Заявки на доступ» (ошибки регистрации логируются и не ломают запуск).
 
 ## Разработка
 
