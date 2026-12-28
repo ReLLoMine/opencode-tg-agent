@@ -56,7 +56,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   `session.execution.failed` → **только владельцу в приватный чат** (в origin-группы не
   отправляется). Формат (`formatExecutionError`): если схема ошибки известна (провайдерская
   `type`/`message` или `errors[]`) — структурный конверт `⚠️ Ошибка выполнения`, `type: …`,
-  `message: …` (до ~300 символов, без `response.body`); если схема неизвестна — фейсде
+  `message: …` (до ~300 символов, без `response.body`); если схема неизвестна —
   код-блок ```` ```json … ``` ```` с сырым JSON (до ~1500 символов).
 - **События и вложения**: `new_chat_members`/`left_chat_member` (`member_joined`/`member_left`),
   **опросы/викторины** (`poll` → `event="poll"`, голоса `poll_answer` пассивно в архив),
