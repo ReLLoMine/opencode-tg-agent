@@ -6,8 +6,12 @@ import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
 import {
   BOT_COMMANDS,
+  HELP_TEXT_MD,
   approvePending,
   buildPromptText,
+  formatChatsMd,
+  formatPendingMd,
+  mdSafeText,
   chatKind,
   describeFormFields,
   formatExecutionError,
@@ -49,14 +53,6 @@ function emojiBase(e: string): string {
   return e.replace(/\uFE0F/g, "").trim();
 }
 
-const HELP = [
-  "Агент в Telegram. Просто напиши сообщение в этот чат — оно уйдёт агенту.",
-  "Команды:",
-  "/new — пересоздать сессию агента для всех чатов",
-  "/chats — список одобренных чатов",
-  "/pending — заявки на доступ (и их коды)",
-  "/help — эта справка",
-].join("\n");
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -599,27 +595,15 @@ export class TgAgent {
     const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
 
     if (command === "/start" || command === "/help") {
-      await this.sendText(m.chatId, HELP);
+      await this.sendText(m.chatId, command === "/start" ? "**👋 Привет!**\n\n" + HELP_TEXT_MD : HELP_TEXT_MD);
       return;
     }
     if (command === "/chats") {
-      const lines = this.approvedChats().map(
-        (c) => `${c.alias} — chat_id ${c.chatId} (${c.kind}${c.title ? ", " + c.title : ""})`,
-      );
-      await this.sendText(m.chatId, lines.length ? lines.join("\n") : "Нет одобренных чатов.");
+      await this.sendText(m.chatId, formatChatsMd(this.approvedChats()));
       return;
     }
     if (command === "/pending") {
-      const list = Object.values(this.pending);
-      const lines = list.length
-        ? list.map((p) => `код ${p.code} — ${p.title ?? p.chatId} (chat_id ${p.chatId})`)
-        : [];
-      await this.sendText(
-        m.chatId,
-        lines.length
-          ? `Заявки:\n${lines.join("\n")}\n\nОдобрить: /tg-approve <код> в OpenCode (или кнопкой в карточке).`
-          : "Заявок нет.",
-      );
+      await this.sendText(m.chatId, formatPendingMd(Object.values(this.pending)));
       return;
     }
     if (command === "/new") {
@@ -993,7 +977,15 @@ export class TgAgent {
       const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
       await this.switchAgent(created.id);
       await this.saveSession(created.id);
-      const note = `🆕 Сессия агента пересоздана${by ? ` (${by})` : ""}.`;
+      const note = [
+        "**🆕 Сессия агента пересоздана**",
+        by ? `_Инициатор: ${mdSafeText(by)}_` : "",
+        `Новая сессия: \`${created.id}\``,
+        "",
+        "_Все одобренные чаты теперь работают в новой сессии._",
+      ]
+        .filter((l) => l !== "")
+        .join("\n");
       for (const c of this.approvedChats()) await this.sendText(c.chatId, note);
     } catch (e) {
       this.warn("new session failed:", describeError(e));

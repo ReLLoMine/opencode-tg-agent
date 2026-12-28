@@ -8,7 +8,11 @@ import {
   approvePending,
   buildPromptText,
   describeFormFields,
+  formatChatsMd,
   formatExecutionError,
+  formatPendingMd,
+  HELP_TEXT_MD,
+  mdSafeText,
   formatHistoryLine,
   markdownToHtml,
   parseFormAnswer,
@@ -545,4 +549,30 @@ test("formatHistoryLine: outbound edit/delete events render as agent actions", (
   assert.match(edit, /#77 agent edited: новый текст/);
   const del = formatHistoryLine({ chatId: -1, messageId: 77, ts: 0, direction: "delete" });
   assert.match(del, /#77 agent deleted$/);
+});
+
+test("pretty bot command formatting helpers (mdSafeText, chats, pending, help)", () => {
+  const safe = mdSafeText("A *bold* _it_ [x] `c` #1 | z ~q~");
+  assert.ok(!/[*_\[\]`#|~]/.test(safe));
+  assert.match(safe, /A ·bold·/);
+  const chats = formatChatsMd([
+    { alias: "work", title: "Me *bold* [x]", chatId: -100, kind: "supergroup" },
+    { alias: "me", chatId: 200, kind: "private" },
+  ]);
+  assert.match(chats, /\*\*🗂 Одобренные чаты\*\*/);
+  assert.match(chats, /• \*\*work\*\* — _Me ·bold· \(x\)_ · supergroup · id `-100`/);
+  assert.match(chats, /• \*\*me\*\* · private · id `200`/);
+  assert.match(chats, /\/new — новая сессия/);
+  assert.ok(!chats.includes("**bold**"));
+  assert.match(formatChatsMd([]), /_Пока нет одобренных чатов\._/);
+  const pending = formatPendingMd([
+    { code: "1234", title: "New *Group*", chatId: 301, kind: "group" },
+  ]);
+  assert.match(pending, /\*\*🔔 Заявки на доступ\*\*/);
+  assert.match(pending, /Ожидают одобрения: 1/);
+  assert.match(pending, /• код `1234` — _New ·Group·_ · group · id `301`/);
+  assert.match(pending, /`\/tg-approve <код>`/);
+  assert.match(formatPendingMd([]), /_Заявок нет\._/);
+  assert.match(HELP_TEXT_MD, /\*\*🤖 Агент в Telegram\*\*/);
+  assert.match(HELP_TEXT_MD, /• \/chats — список одобренных чатов/);
 });

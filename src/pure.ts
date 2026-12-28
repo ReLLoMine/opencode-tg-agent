@@ -2,6 +2,69 @@ import type { Access, ArchivedMsg, FormField, Origin } from "./types.ts";
 
 export const MAX_MESSAGE_LEN = 4096;
 
+/** Neutralize Markdown metacharacters in user-controlled strings (titles, aliases, names). */
+export function mdSafeText(s: string): string {
+  return String(s ?? "")
+    .replace(/\r?\n/g, " ")
+    .replace(/`/g, "'")
+    .replace(/\*/g, "·")
+    .replace(/_/g, " ")
+    .replace(/~/g, "-")
+    .replace(/\|/g, "/")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/#/g, "№")
+    .trim();
+}
+
+export const HELP_TEXT_MD = [
+  "**🤖 Агент в Telegram**",
+  "",
+  "Просто напиши сообщение в этот чат — оно уйдёт агенту.",
+  "",
+  "**Команды**",
+  "• /new — пересоздать сессию агента для всех чатов",
+  "• /chats — список одобренных чатов",
+  "• /pending — заявки на доступ и их коды",
+  "• /help — эта справка",
+  "",
+  "_Ответы приходят через инструменты агента; можно просто отреагировать на сообщение — например 😂 или 👍._",
+].join("\n");
+
+export function formatChatsMd(
+  chats: Array<{ alias: string; title?: string; chatId: number; kind: string }>,
+): string {
+  const lines = ["**🗂 Одобренные чаты**"];
+  if (chats.length === 0) {
+    lines.push("", "_Пока нет одобренных чатов._", "", "_Новый чат появится здесь после одобрения заявки._");
+    return lines.join("\n");
+  }
+  lines.push(`_Всего: ${chats.length}_`, "");
+  for (const c of chats) {
+    const title = c.title ? ` — _${mdSafeText(c.title)}_` : "";
+    lines.push(`• **${mdSafeText(c.alias)}**${title} · ${c.kind} · id \`${c.chatId}\``);
+  }
+  lines.push("", "_/new — новая сессия · /pending — заявки · /help — справка_");
+  return lines.join("\n");
+}
+
+export function formatPendingMd(
+  pending: Array<{ code: string; title?: string; chatId: number; kind: string }>,
+): string {
+  const lines = ["**🔔 Заявки на доступ**"];
+  if (pending.length === 0) {
+    lines.push("", "_Заявок нет._", "", "_Новые чаты появятся здесь с кодом для одобрения._");
+    return lines.join("\n");
+  }
+  lines.push(`_Ожидают одобрения: ${pending.length}_`, "");
+  for (const p of pending) {
+    const title = p.title ? ` — _${mdSafeText(p.title)}_` : "";
+    lines.push(`• код \`${mdSafeText(p.code)}\`${title} · ${p.kind} · id \`${p.chatId}\``);
+  }
+  lines.push("", "_Одобрить: \`/tg-approve <код>\` в OpenCode или кнопкой в карточке доступа._");
+  return lines.join("\n");
+}
+
 /** Bot command menu registered in Telegram via setMyCommands. */
 export const BOT_COMMANDS = [
   { command: "start", description: "Запустить бота" },

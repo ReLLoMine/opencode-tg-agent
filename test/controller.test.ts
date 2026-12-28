@@ -1421,3 +1421,62 @@ test("telegram_stickers / telegram_sticker: cached pack listing and sending by e
     h.cleanup();
   }
 });
+
+test("bot commands render pretty Markdown->HTML with escaping and hints", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.access["200"].title = "Me *bold* [x]";
+    const lastTo = (chatId: number) => h.sent.filter((s) => s.chatId === chatId).at(-1)!;
+
+    await h.agent.handleMessage(h.msg(200, 10, "/help"));
+    let m = lastTo(200);
+    assert.equal(m.opts.parseMode, "HTML");
+    assert.match(m.text, /<b>🤖 Агент в Telegram<\/b>/);
+    assert.match(m.text, /<b>Команды<\/b>/);
+    assert.match(m.text, /• \/new — пересоздать сессию агента/);
+    assert.match(m.text, /<i>Ответы приходят через инструменты агента/);
+
+    await h.agent.handleMessage(h.msg(200, 11, "/start"));
+    m = lastTo(200);
+    assert.match(m.text, /<b>👋 Привет!<\/b>/);
+    assert.match(m.text, /<b>🤖 Агент в Telegram<\/b>/);
+
+    await h.agent.handleMessage(h.msg(200, 12, "/chats"));
+    m = lastTo(200);
+    assert.match(m.text, /<b>🗂 Одобренные чаты<\/b>/);
+    assert.match(m.text, /<i>Всего: 2<\/i>/);
+    assert.match(m.text, /• <b>work<\/b> — <i>Work<\/i> · supergroup · id <code>-100<\/code>/);
+    assert.match(m.text, /• <b>me<\/b> — <i>Me ·bold· \(x\)<\/i> · private · id <code>200<\/code>/);
+    assert.ok(!m.text.includes("<b>bold</b>"), "titles must be escaped/neutralized");
+    assert.match(m.text, /\/new — новая сессия · \/pending/);
+
+    await h.agent.handleMessage(h.msg(200, 13, "/pending"));
+    m = lastTo(200);
+    assert.match(m.text, /<b>🔔 Заявки на доступ<\/b>/);
+    assert.match(m.text, /<i>Заявок нет\.<\/i>/);
+
+    // pending request from a new group with markdown chars in title
+    await h.agent.handleMessage({
+      chat: { id: 301, type: "group", title: "New *Group*" },
+      from: { id: 9, is_bot: false, first_name: "G" },
+      message_id: 1,
+      date: Math.floor(Date.now() / 1000),
+      text: "hi",
+    });
+    await h.agent.handleMessage(h.msg(200, 14, "/pending"));
+    m = lastTo(200);
+    assert.match(m.text, /<i>Ожидают одобрения: 1<\/i>/);
+    assert.match(m.text, /• код <code>\d{4}<\/code> — <i>New ·Group·<\/i> · group · id <code>301<\/code>/);
+    assert.match(m.text, /<code>\/tg-approve &lt;код&gt;<\/code>/);
+
+    await h.agent.handleMessage(h.msg(200, 15, "/new"));
+    const announcement = h.sent.find((s) => /Сессия агента пересоздана/.test(s.text))!;
+    assert.ok(announcement);
+    assert.match(announcement.text, /<b>🆕 Сессия агента пересоздана<\/b>/);
+    assert.match(announcement.text, /<i>Инициатор: Vasya<\/i>/);
+    assert.match(announcement.text, /Новая сессия: <code>s\d+<\/code>/);
+    assert.match(announcement.text, /<i>Все одобренные чаты теперь работают в новой сессии\.<\/i>/);
+  } finally {
+    h.cleanup();
+  }
+});
