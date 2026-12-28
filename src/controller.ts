@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
@@ -1946,12 +1947,50 @@ export class TgAgent {
   }
 
   /** Download sticker previews (.webp; .webm + ffmpeg frame if possible; .tgs just marked) into mediaDir/stickers/<pack>/. */
+  private runStickerAtlas(
+    out: string,
+    items: Array<{ path: string; idx: number; emoji: string }>,
+    columns: number,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let script: string;
+      try {
+        script = fileURLToPath(new URL("../scripts/sticker_atlas.py", import.meta.url));
+      } catch {
+        script = join(process.cwd(), "scripts", "sticker_atlas.py");
+      }
+      const python = process.env.TG_AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3");
+      try {
+        execFile(
+          python,
+          [script, "--out", out, "--items", JSON.stringify(items), "--columns", String(columns)],
+          { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 },
+          (err: any, stdout: string, stderr: string) => {
+            if (err) {
+              const detail = (stderr || stdout || err.message || "atlas failed").toString().trim().slice(0, 300);
+              reject(new Error(detail));
+            } else {
+              resolve();
+            }
+          },
+        );
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  /** Download sticker previews (.webp; .webm + ffmpeg frame if possible; .tgs just marked) into mediaDir/stickers/<pack>/
+   *  and compose a labeled contact-sheet atlas (8 columns by default). Returns atlas path first; individual file paths
+   *  are listed only with separate=true. */
   async toolStickerPreview(input: {
     name?: string;
     emoji?: string;
     from?: number;
     limit?: number;
     refresh?: boolean;
+    separate?: boolean;
+    columns?: number;
   }): Promise<string> {
     await this.refreshState();
     const name = String(input?.name ?? "").trim();
@@ -1973,27 +2012,81 @@ export class TgAgent {
     if (slice.length === 0) {
       return `В паке ${pack.name} нет стикеров в диапазоне с ${from} (всего${emojiFilter ? ` по ${emojiFilter}` : ""}: ${items.length}).`;
     }
-    const lines = [
-      `Пак ${pack.name} — ${pack.title}, стикеры ${from}–${from + slice.length - 1} из ${items.length}${emojiFilter ? ` (фильтр ${emojiFilter})` : ""}:`,
-    ];
+    const separate = input?.separate === true;
+    const columns = Math.min(Math.max(Math.floor(Number(input?.columns) || 8), 1), 16);
+    const details: Array<{
+      x: { s: any; idx: number };
+      res: Awaited<ReturnType<TgAgent["cacheStickerFile"]>>;
+      kindNote: string;
+      shortNote: string;
+    }> = [];
+    const atlasItems: Array<{ path: string; idx: number; emoji: string }> = [];
     for (const x of slice) {
       const res = await this.cacheStickerFile(pack.name, x.idx, x.s);
-      const label = `${x.idx}. ${x.s?.emoji ?? "•"}`;
-      if (res.error) {
-        lines.push(`${label} — ошибка скачивания: ${res.error}`);
-        continue;
-      }
-      const kindNote =
-        res.kind === "static"
+      const kindNote = res.error
+        ? ""
+        : res.kind === "static"
           ? "webp"
           : res.kind === "animated"
             ? "animated .tgs (вектор Lottie, превью-картинки нет)"
             : res.framePath
               ? `video .webm; кадр: ${res.framePath}`
               : "video .webm (ffmpeg-кадр не извлечён)";
-      lines.push(`${label} — ${res.path} (${kindNote})${res.cached ? " [cache]" : ""}`);
+      const shortNote = res.error
+        ? ""
+        : res.kind === "static"
+          ? "webp"
+          : res.kind === "animated"
+            ? "animated .tgs — пропущен в атласе"
+            : res.framePath
+              ? "video .webm — кадр в атласе"
+              : "video .webm — пропущен в атласе (нет кадра)";
+      details.push({ x, res, kindNote, shortNote });
+      if (!res.error) {
+        if (res.kind === "static" && res.path) atlasItems.push({ path: res.path, idx: x.idx, emoji: String(x.s?.emoji ?? "") });
+        else if (res.kind === "video" && res.framePath)
+          atlasItems.push({ path: res.framePath, idx: x.idx, emoji: String(x.s?.emoji ?? "") });
+      }
     }
-    lines.push("", `Путь к медиа: ${join(this.cfg.mediaDir, "stickers")}; картинки можно открыть через read.`);
+    let atlasPath: string | undefined;
+    let atlasError: string | undefined;
+    if (atlasItems.length > 0) {
+      const safePack = String(pack.name || "pack").replace(/[^\w.-]+/g, "_");
+      const dir = join(this.cfg.mediaDir, "stickers", safePack);
+      const outPath = join(
+        dir,
+        `atlas_${String(from).padStart(4, "0")}-${String(from + slice.length - 1).padStart(4, "0")}.png`,
+      );
+      try {
+        await this.runStickerAtlas(outPath, atlasItems, columns);
+        atlasPath = outPath;
+      } catch (e) {
+        atlasError = describeError(e);
+      }
+    }
+    const lines: string[] = [];
+    if (atlasPath) {
+      lines.push(`Атлас: ${atlasPath} (${atlasItems.length} стикеров, ${columns} колонок)`);
+    } else if (atlasError) {
+      lines.push(`Атлас не собран: ${atlasError}`);
+    } else {
+      lines.push("Атлас не собран: нет растровых кадров (.tgs / видео без кадра)");
+    }
+    lines.push(
+      `Пак ${pack.name} — ${pack.title}, стикеры ${from}–${from + slice.length - 1} из ${items.length}${emojiFilter ? ` (фильтр ${emojiFilter})` : ""}:`,
+    );
+    const showPaths = separate || !atlasPath;
+    for (const d of details) {
+      const label = `${d.x.idx}. ${d.x.s?.emoji ?? "•"}`;
+      if (d.res.error) {
+        lines.push(`${label} — ошибка скачивания: ${d.res.error}`);
+      } else if (showPaths) {
+        lines.push(`${label} — ${d.res.path} (${d.kindNote})${d.res.cached ? " [cache]" : ""}`);
+      } else {
+        lines.push(`${label} — ${d.shortNote}${d.res.cached ? " [cache]" : ""}`);
+      }
+    }
+    lines.push("", `Путь к медиа: ${join(this.cfg.mediaDir, "stickers")}; атлас и файлы можно открыть через read.`);
     return lines.join("\n");
   }
 

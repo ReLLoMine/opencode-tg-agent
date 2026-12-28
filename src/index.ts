@@ -115,9 +115,11 @@ export default Plugin.define({
         name: "sticker_preview",
         description:
           "Download sticker images of a pack into <mediaDir>/stickers/<pack>/NN_<unique>.<ext> (cached by file_id) " +
-          "and return paths + emoji/index, so you can inspect them with read. Static stickers -> .webp; video stickers -> " +
-          ".webm (+ ffmpeg frame .jpg if ffmpeg is available); animated .tgs are saved and marked as vector (no bitmap preview). " +
-          "Options: name (required), emoji filter, from (1-based, default 1), limit (1-30, default 10), refresh (sticker set cache).",
+          "and compose a labeled contact-sheet atlas (PNG, 8 columns by default, #index captions) in the same folder; " +
+          "returns the atlas path FIRST. Static .webp stickers and video .webm frames (ffmpeg) go into the atlas; animated .tgs " +
+          "are saved and marked as vector / skipped in the atlas. Individual file paths are listed only with separate=true " +
+          "(if the atlas cannot be built they are shown as fallback). Options: name (required), emoji filter, from (1-based, " +
+          "default 1), limit (1-30, default 10), refresh (sticker set cache), separate, columns (1-16, default 8).",
         input: {
           type: "object",
           properties: {
@@ -126,6 +128,8 @@ export default Plugin.define({
             from: { type: "number", description: "1-based start index within filtered stickers (default 1)" },
             limit: { type: "number", description: "How many stickers to download/show (1-30, default 10)" },
             refresh: { type: "boolean", description: "Bypass getStickerSet cache" },
+            separate: { type: "boolean", description: "Also list individual sticker file paths (default false: atlas path only + compact lines)" },
+            columns: { type: "number", description: "Atlas columns (1-16, default 8)" },
           },
           required: ["name"],
           additionalProperties: false,

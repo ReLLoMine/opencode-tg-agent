@@ -80,11 +80,16 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   file_id (type/animated/video)`, без `name` — сводка закэшированных паков «пак → эмодзи»),
   **`telegram_sticker({sticker? | setName+emoji/index?, to?/chat?, thread?, replyTo?})`** —
   отправка стикера через `sendSticker` (по `file_id` или выбор из пака по эмодзи/индексу),
-  **`telegram_sticker_preview({name, emoji?, from?, limit?, refresh?})`** — скачивает превью
-  стикеров пака (`getFile` → download) в `<mediaDir>/stickers/<pack>/NN_<unique>.<ext>`
-  (кэш по `file_id`; `.webp` — картинка, `.webm` — видео + ffmpeg-кадр `.frame.jpg`, если
-  есть ffmpeg; `.tgs` — помечается как animated-вектор без bitmap-превью) и возвращает
-  список путей + эмодзи/индекс для просмотра через `read`,
+  **`telegram_sticker_preview({name, emoji?, from?, limit?, refresh?, separate?, columns?})`** —
+  скачивает превью стикеров пака (`getFile` → download) в
+  `<mediaDir>/stickers/<pack>/NN_<unique>.<ext>` (кэш по `file_id`; `.webp` — картинка,
+  `.webm` — видео + ffmpeg-кадр `.frame.jpg`, `.tgs` — animated-вектор без bitmap-превью),
+  склеивает растровые стикеры (webp + кадры видео) в **атлас-контактный лист**
+  `<pack>/atlas_<from>-<to>.png` (Pillow; 8 колонок по умолчанию, подписи `#index`;
+  `columns` 1–16) и возвращает **путь к атласу первой строкой**; отдельные пути к файлам
+  выводятся только при `separate: true` (или как fallback, если атлас не собрался / нет
+  Pillow). Нужен Python с Pillow (`TG_AGENT_PYTHON` — интерпретатор), иначе fallback на
+  отдельные файлы,
   `telegram_edit`, `telegram_delete`,
   `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
   сообщение; можно молча поставить 😂/🎉/👍 и вызвать `telegram_pass()`; реакция агента

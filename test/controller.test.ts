@@ -1691,3 +1691,35 @@ test("telegram_sticker_preview downloads webp/video/tgs stickers into mediaDir w
     h.cleanup();
   }
 });
+
+test("telegram_sticker_preview builds labeled atlas first; separate paths only with separate=true", async () => {
+  const h = makeHarness();
+  try {
+    // valid 1x1 PNG bytes (PIL sniffs content regardless of .webp extension)
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGM8ISfHgA0wYRUdtBIA0MoBFD5jqJkAAAAASUVORK5CYII=",
+      "base64",
+    );
+    h.api.downloadFile = async () => new Uint8Array(png);
+    const res = await h.agent.toolStickerPreview({ name: "meme_pack", limit: 2 });
+    const firstLine = res.split("\n")[0];
+    const m = firstLine.match(/^Атлас: (.+atlas_0001-0002\.png) \(\d+ стикеров, 8 колонок\)/);
+    assert.ok(m, `atlas path must be first line, got: ${firstLine}`);
+    const atlasPath = m![1];
+    assert.ok(atlasPath.startsWith(join(h.cfg.mediaDir, "stickers", "meme_pack")));
+    assert.ok(existsSync(atlasPath), "atlas PNG must exist");
+    // default (separate=false): individual file path is not listed
+    assert.ok(!res.includes("01_u1.webp"), "individual paths hidden when atlas is built");
+    assert.match(res, /1\. 😂 — webp/);
+    assert.match(res, /2\. 😂 — video \.webm/);
+    assert.ok(res.includes("кадр в атласе") || res.includes("пропущен в атласе"));
+
+    // separate=true lists individual files too, atlas still first
+    const sep = await h.agent.toolStickerPreview({ name: "meme_pack", limit: 2, separate: true });
+    assert.ok(sep.split("\\n")[0].startsWith("Атлас: "));
+    assert.ok(sep.includes("01_u1.webp"));
+    assert.ok(sep.includes("02_u2.webm"));
+  } finally {
+    h.cleanup();
+  }
+});
