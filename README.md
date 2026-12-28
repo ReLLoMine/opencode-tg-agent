@@ -80,6 +80,11 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   file_id (type/animated/video)`, без `name` — сводка закэшированных паков «пак → эмодзи»),
   **`telegram_sticker({sticker? | setName+emoji/index?, to?/chat?, thread?, replyTo?})`** —
   отправка стикера через `sendSticker` (по `file_id` или выбор из пака по эмодзи/индексу),
+  **`telegram_sticker_preview({name, emoji?, from?, limit?, refresh?})`** — скачивает превью
+  стикеров пака (`getFile` → download) в `<mediaDir>/stickers/<pack>/NN_<unique>.<ext>`
+  (кэш по `file_id`; `.webp` — картинка, `.webm` — видео + ffmpeg-кадр `.frame.jpg`, если
+  есть ffmpeg; `.tgs` — помечается как animated-вектор без bitmap-превью) и возвращает
+  список путей + эмодзи/индекс для просмотра через `read`,
   `telegram_edit`, `telegram_delete`,
   `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
   сообщение; можно молча поставить 😂/🎉/👍 и вызвать `telegram_pass()`; реакция агента

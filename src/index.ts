@@ -96,7 +96,7 @@ export default Plugin.define({
         description:
           'Show stickers of a Telegram sticker pack (getStickerSet, cached): pack name from link t.me/addstickers/<name> -> ' +
           "list `index. emoji — file_id (type/animated/video)`. Optional emoji filter. Without name — show cached packs " +
-          "pack -> emojis. Then send one with telegram_sticker({setName, emoji|index}) or telegram_sticker({sticker: file_id}).",
+          "pack -> emojis. Then send one with telegram_sticker({setName, emoji|index}) or telegram_sticker({sticker: file_id}); to download and look at sticker images use telegram_sticker_preview.",
         input: {
           type: "object",
           properties: {
@@ -109,6 +109,29 @@ export default Plugin.define({
         },
         options: { namespace: "telegram", codemode: true },
         execute: async (input: any) => ({ content: await agent.toolStickers(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "sticker_preview",
+        description:
+          "Download sticker images of a pack into <mediaDir>/stickers/<pack>/NN_<unique>.<ext> (cached by file_id) " +
+          "and return paths + emoji/index, so you can inspect them with read. Static stickers -> .webp; video stickers -> " +
+          ".webm (+ ffmpeg frame .jpg if ffmpeg is available); animated .tgs are saved and marked as vector (no bitmap preview). " +
+          "Options: name (required), emoji filter, from (1-based, default 1), limit (1-30, default 10), refresh (sticker set cache).",
+        input: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Sticker pack name (from t.me/addstickers/<name>)" },
+            emoji: { type: "string", description: "Optional: only stickers with this emoji" },
+            from: { type: "number", description: "1-based start index within filtered stickers (default 1)" },
+            limit: { type: "number", description: "How many stickers to download/show (1-30, default 10)" },
+            refresh: { type: "boolean", description: "Bypass getStickerSet cache" },
+          },
+          required: ["name"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolStickerPreview(input ?? {}) }),
       });
 
       editor.add({

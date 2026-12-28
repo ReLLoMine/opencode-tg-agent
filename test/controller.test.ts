@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
@@ -1653,6 +1653,40 @@ test("incoming sticker metadata is present in media-group prompt too (file_id/se
     // agent can remember and resend by file_id later
     await h.agent.toolSticker({ to: "origin", sticker: "stkA" });
     assert.equal(h.media.filter((m) => m.kind === "sticker").at(-1).spec.fileId, "stkA");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_sticker_preview downloads webp/video/tgs stickers into mediaDir with cache and range", async () => {
+  const h = makeHarness();
+  try {
+    const res = await h.agent.toolStickerPreview({ name: "meme_pack", limit: 3 });
+    const dir = join(h.cfg.mediaDir, "stickers", "meme_pack");
+    const f1 = join(dir, "01_u1.webp");
+    const f2 = join(dir, "02_u2.webm");
+    const f3 = join(dir, "03_u3.tgs");
+    assert.ok(existsSync(f1), "static sticker .webp saved");
+    assert.ok(existsSync(f2), "video sticker .webm saved");
+    assert.ok(existsSync(f3), "animated sticker .tgs saved");
+    assert.match(res, /1\. 😂 — .*01_u1\.webp \(webp\)/);
+    assert.match(res, /2\. 😂 — .*02_u2\.webm \(video \.webm/);
+    assert.match(res, /3\. 🎉 — .*03_u3\.tgs \(animated \.tgs/);
+    assert.deepEqual(h.api.fileCalls, ["stk1", "stk2", "stk3"]);
+
+    // second call uses cache (no new getFile calls)
+    h.api.fileCalls.length = 0;
+    const cached = await h.agent.toolStickerPreview({ name: "meme_pack", limit: 3 });
+    assert.deepEqual(h.api.fileCalls, []);
+    assert.match(cached, /01_u1\.webp.*\[cache\]/);
+
+    // emoji filter + from/limit range (2nd 😂 -> pack index 2)
+    h.api.fileCalls.length = 0;
+    const filtered = await h.agent.toolStickerPreview({ name: "meme_pack", emoji: "😂", from: 2, limit: 1 });
+    assert.match(filtered, /стикеры 2–2 из 2 \(фильтр 😂\)/);
+    assert.match(filtered, /2\. 😂 — .*02_u2\.webm/);
+    assert.ok(!filtered.includes("01_u1"));
+    assert.deepEqual(h.api.fileCalls, []);
   } finally {
     h.cleanup();
   }

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
@@ -120,6 +121,10 @@ export class TgAgent {
   private stickerSets = new Map<
     string,
     { name: string; title: string; sticker_type: string; stickers: any[]; fetchedAt: number }
+  >();
+  private stickerPreviewCache = new Map<
+    string,
+    { path: string; ext: string; framePath?: string; kind: "static" | "animated" | "video" }
   >();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
   private currentReaction = new Map<string, string>();
@@ -1881,6 +1886,115 @@ export class TgAgent {
   private stickerDesc(s: any): string {
     const flags = [s?.is_animated ? "animated" : "", s?.is_video ? "video" : ""].filter(Boolean).join(", ");
     return `${s?.type ?? "sticker"}${flags ? ` (${flags})` : ""}`;
+  }
+
+  private extractVideoFrame(input: string, output: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      try {
+        execFile(
+          "ffmpeg",
+          ["-hide_banner", "-loglevel", "error", "-y", "-i", input, "-frames:v", "1", output],
+          { timeout: 15_000 },
+          (err: any) => resolve(!err && existsSync(output)),
+        );
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  private async cacheStickerFile(packName: string, idx: number, st: any): Promise<{
+    path?: string;
+    ext: string;
+    framePath?: string;
+    kind: "static" | "animated" | "video";
+    error?: string;
+    cached?: boolean;
+  }> {
+    const kind: "static" | "animated" | "video" = st?.is_video ? "video" : st?.is_animated ? "animated" : "static";
+    const ext = kind === "video" ? ".webm" : kind === "animated" ? ".tgs" : ".webp";
+    const fileId = String(st?.file_id ?? "");
+    const cached = fileId ? this.stickerPreviewCache.get(fileId) : undefined;
+    if (cached && existsSync(cached.path) && (!cached.framePath || existsSync(cached.framePath))) {
+      return { ...cached, cached: true };
+    }
+    const safePack = String(packName || "pack").replace(/[^\w.-]+/g, "_");
+    const unique = String(st?.file_unique_id || fileId || `${idx}`).replace(/[^\w.-]+/g, "_");
+    const dir = join(this.cfg.mediaDir, "stickers", safePack);
+    mkdirSync(dir, { recursive: true });
+    const base = `${String(idx).padStart(2, "0")}_${unique}`;
+    const path = join(dir, base + ext);
+    try {
+      if (!existsSync(path)) {
+        const info = await this.api.getFile(fileId);
+        if (!info?.file_path) return { ext, kind, error: "Telegram не вернул file_path" };
+        const bytes = await this.api.downloadFile(info.file_path, this.aborter.signal);
+        writeFileSync(path, bytes);
+      }
+      let framePath: string | undefined;
+      if (kind === "video") {
+        const candidate = join(dir, base + ".frame.jpg");
+        if (existsSync(candidate)) framePath = candidate;
+        else if (await this.extractVideoFrame(path, candidate)) framePath = candidate;
+      }
+      const rec = { path, ext, framePath, kind };
+      if (fileId) this.stickerPreviewCache.set(fileId, rec);
+      return rec;
+    } catch (e) {
+      return { ext, kind, error: describeError(e) };
+    }
+  }
+
+  /** Download sticker previews (.webp; .webm + ffmpeg frame if possible; .tgs just marked) into mediaDir/stickers/<pack>/. */
+  async toolStickerPreview(input: {
+    name?: string;
+    emoji?: string;
+    from?: number;
+    limit?: number;
+    refresh?: boolean;
+  }): Promise<string> {
+    await this.refreshState();
+    const name = String(input?.name ?? "").trim();
+    if (!name) throw new Error("name of sticker pack is required (from t.me/addstickers/<name>)");
+    const pack = await this.getStickerPack(name, input?.refresh === true);
+    let items: Array<{ s: any; idx: number }> = pack.stickers.map((s: any, i: number) => ({ s, idx: i + 1 }));
+    const emojiFilter = typeof input?.emoji === "string" && input.emoji.trim() ? input.emoji.trim() : "";
+    if (emojiFilter) {
+      const q = emojiBase(emojiFilter);
+      items = items.filter((x) => emojiBase(String(x.s?.emoji ?? "")) === q);
+      if (items.length === 0) {
+        const avail = [...new Set(pack.stickers.map((s: any) => s.emoji).filter(Boolean))].slice(0, 40).join(" ");
+        throw new Error(`В паке ${pack.name} нет стикера с эмодзи ${emojiFilter}. Есть: ${avail}`);
+      }
+    }
+    const from = Math.max(1, Math.floor(Number(input?.from) || 1));
+    const limit = Math.min(Math.max(Math.floor(Number(input?.limit) || 10), 1), 30);
+    const slice = items.slice(from - 1, from - 1 + limit);
+    if (slice.length === 0) {
+      return `В паке ${pack.name} нет стикеров в диапазоне с ${from} (всего${emojiFilter ? ` по ${emojiFilter}` : ""}: ${items.length}).`;
+    }
+    const lines = [
+      `Пак ${pack.name} — ${pack.title}, стикеры ${from}–${from + slice.length - 1} из ${items.length}${emojiFilter ? ` (фильтр ${emojiFilter})` : ""}:`,
+    ];
+    for (const x of slice) {
+      const res = await this.cacheStickerFile(pack.name, x.idx, x.s);
+      const label = `${x.idx}. ${x.s?.emoji ?? "•"}`;
+      if (res.error) {
+        lines.push(`${label} — ошибка скачивания: ${res.error}`);
+        continue;
+      }
+      const kindNote =
+        res.kind === "static"
+          ? "webp"
+          : res.kind === "animated"
+            ? "animated .tgs (вектор Lottie, превью-картинки нет)"
+            : res.framePath
+              ? `video .webm; кадр: ${res.framePath}`
+              : "video .webm (ffmpeg-кадр не извлечён)";
+      lines.push(`${label} — ${res.path} (${kindNote})${res.cached ? " [cache]" : ""}`);
+    }
+    lines.push("", `Путь к медиа: ${join(this.cfg.mediaDir, "stickers")}; картинки можно открыть через read.`);
+    return lines.join("\n");
   }
 
   /** List stickers of a pack (cached getStickerSet), or summaries of cached packs when name is omitted. */
