@@ -9,6 +9,7 @@ export interface AgentConfig {
   chatIDs: number[];
   agent?: string;
   sessionTitle: string;
+  sessionsDb?: string;
   archiveFile: string;
   mediaDir: string;
   keepAliveMs: number;
@@ -77,6 +78,10 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     chatIDs,
     agent: typeof opts.agent === "string" && opts.agent ? opts.agent : undefined,
     sessionTitle: typeof opts.sessionTitle === "string" && opts.sessionTitle ? opts.sessionTitle : "Telegram Agent",
+    sessionsDb:
+      typeof opts.sessionsDb === "string" && opts.sessionsDb
+        ? absPath(opts.sessionsDb, locationDir)
+        : undefined,
     archiveFile: typeof opts.archiveFile === "string" && opts.archiveFile ? absPath(opts.archiveFile, locationDir) : archiveDefault,
     mediaDir:
       typeof opts.mediaDir === "string" && opts.mediaDir

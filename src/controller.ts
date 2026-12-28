@@ -10,7 +10,13 @@ import {
   approvePending,
   buildPromptText,
   formatChatsMd,
+  formatNoPreviousSessionMd,
   formatPendingMd,
+  formatSessionAlreadyCurrentMd,
+  formatSessionAmbiguousMd,
+  formatSessionNotFoundMd,
+  formatSessionsMd,
+  formatSessionSwitchedMd,
   mdSafeText,
   chatKind,
   describeFormFields,
@@ -20,10 +26,19 @@ import {
   parseFormAnswer,
   parseTgMessage,
   parseTgReaction,
+  resolveSessionArg,
   shortenForCard,
   splitText,
   type InboundMessage,
 } from "./pure.ts";
+import {
+  SESSION_HISTORY_LIMIT,
+  defaultOpenCodeDbPath,
+  mergeSessionLists,
+  normalizeSessionHistory,
+  normalizeTs,
+  readSessionsFromDb,
+} from "./sessions.ts";
 import type {
   Access,
   ArchivedMsg,
@@ -35,6 +50,7 @@ import type {
   PendingForm,
   PermissionCard,
   QueueItem,
+  SessionRecord,
   Turn,
 } from "./types.ts";
 
@@ -42,6 +58,7 @@ const K_ACCESS = "tg.access";
 const K_PENDING = "tg.pending";
 const K_OFFSET = "tg.offset";
 const K_SESSION = "tg.session";
+const K_SESSIONS = "tg.sessions";
 const K_LEASE = "tg.lease";
 const K_OWNER = "tg.owner";
 const LEASE_TTL_MS = 90_000;
@@ -86,6 +103,7 @@ export class TgAgent {
   private pending: Record<string, PendingAccess> = {};
   private offset = 0;
   private sessionID?: string;
+  private sessions: SessionRecord[] = [];
   private ownerChatId?: number;
   private botId?: number;
   private botUsername?: string;
@@ -140,6 +158,8 @@ export class TgAgent {
     this.offset = Number(await kv.get(this.kk(K_OFFSET)).catch(() => 0)) || 0;
     const stored = await kv.get(this.kk(K_SESSION)).catch(() => undefined);
     if (typeof stored === "string" && stored) this.sessionID = stored;
+    const storedSessions = await kv.get(this.kk(K_SESSIONS)).catch(() => undefined);
+    this.sessions = normalizeSessionHistory(storedSessions);
     const storedOwner = await kv.get(this.kk(K_OWNER)).catch(() => undefined);
     if (typeof storedOwner === "number" && Number.isFinite(storedOwner)) this.ownerChatId = storedOwner;
 
@@ -293,9 +313,99 @@ export class TgAgent {
     await this.ctx.storage.set(this.kk(K_OFFSET), this.offset).catch((e: unknown) => this.warn("save offset", e));
   }
 
-  private async saveSession(id: string): Promise<void> {
+  private async loadSessionHistory(): Promise<SessionRecord[]> {
+    const raw = await this.ctx.storage.get(this.kk(K_SESSIONS)).catch(() => undefined);
+    if (raw === undefined) return this.sessions;
+    this.sessions = normalizeSessionHistory(raw);
+    return this.sessions;
+  }
+
+  private async saveSessionHistory(list: SessionRecord[]): Promise<void> {
+    const trimmed = list.slice(0, SESSION_HISTORY_LIMIT);
+    this.sessions = trimmed;
+    await this.ctx.storage
+      .set(this.kk(K_SESSIONS), trimmed)
+      .catch((e: unknown) => this.warn("save sessions", e));
+  }
+
+  /** Upsert a session into the bot's KV history (newest first, capped). */
+  private async rememberSession(
+    id: string,
+    meta: { createdAt?: number; title?: string; label?: string; lastUsedAt?: number } = {},
+  ): Promise<void> {
+    if (!id) return;
+    const now = Date.now();
+    const list = await this.loadSessionHistory();
+    const prev = list.find((s) => s.id === id);
+    const rest = list.filter((s) => s.id !== id);
+    const createdAt = normalizeTs(meta.createdAt) ?? prev?.createdAt;
+    const lastUsedAt = normalizeTs(meta.lastUsedAt) ?? now;
+    const title = meta.title?.trim() || prev?.title;
+    const label = meta.label?.trim() || prev?.label;
+    const rec: SessionRecord = {
+      id,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
+      ...(title ? { title } : {}),
+      ...(label ? { label } : {}),
+    };
+    await this.saveSessionHistory([rec, ...rest]);
+  }
+
+  private async touchSession(id: string): Promise<void> {
+    if (!id) return;
+    try {
+      await this.rememberSession(id);
+    } catch {
+      // history is best-effort
+    }
+  }
+
+  /** Live OpenCode sessions from the real DB (`session_v2`), with plugin API fallback. */
+  private async fetchOpenCodeSessions(): Promise<SessionRecord[]> {
+    const directory =
+      typeof this.ctx.location?.directory === "string" && this.ctx.location.directory
+        ? this.ctx.location.directory
+        : undefined;
+    const title = this.cfg.sessionTitle;
+    const dbPath = this.cfg.sessionsDb || defaultOpenCodeDbPath();
+    const fromDb = await readSessionsFromDb(dbPath, { directory, title }).catch(() => []);
+    if (fromDb.length > 0) return fromDb;
+    if (typeof this.ctx.session?.list === "function") {
+      try {
+        const res = await this.ctx.session.list({ limit: 50, order: "desc" });
+        const rows: any[] = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+        const out: SessionRecord[] = [];
+        for (const s of rows) {
+          if (!s || s.parentID) continue;
+          const dirOk = directory && typeof s.directory === "string" && s.directory === directory;
+          const titleOk = title && typeof s.title === "string" && s.title === title;
+          if (!dirOk && !titleOk) continue;
+          const id = typeof s.id === "string" ? s.id : "";
+          if (!id) continue;
+          const rec: SessionRecord = { id };
+          const createdAt = normalizeTs(s.time?.created ?? s.time_created ?? s.created);
+          const lastUsedAt = normalizeTs(s.time?.updated ?? s.time_updated ?? s.updated);
+          if (createdAt !== undefined) rec.createdAt = createdAt;
+          if (lastUsedAt !== undefined) rec.lastUsedAt = lastUsedAt;
+          if (typeof s.title === "string" && s.title.trim()) rec.title = s.title.trim();
+          out.push(rec);
+        }
+        if (out.length > 0) return out;
+      } catch (e) {
+        this.warn("session.list failed:", describeError(e));
+      }
+    }
+    return [];
+  }
+
+  private async saveSession(
+    id: string,
+    meta: { createdAt?: number; title?: string; label?: string } = {},
+  ): Promise<void> {
     this.sessionID = id;
     await this.ctx.storage.set(this.kk(K_SESSION), id).catch((e: unknown) => this.warn("save session", e));
+    await this.rememberSession(id, meta);
   }
 
   // ------------------------------------------------------------------ lease
@@ -608,6 +718,19 @@ export class TgAgent {
     }
     if (command === "/new") {
       await this.newSession(m.fromName);
+      return;
+    }
+    if (command === "/sessions") {
+      await this.loadSessionHistory();
+      const live = await this.fetchOpenCodeSessions();
+      const list = mergeSessionLists(live, this.sessions, this.sessionID);
+      await this.sendText(m.chatId, formatSessionsMd(list, this.sessionID));
+      return;
+    }
+    if (command === "/resume") {
+      const cmdToken = text.split(/\s+/)[0] ?? "";
+      const arg = text.slice(cmdToken.length).trim().split(/\s+/)[0] ?? "";
+      await this.resumeSession(arg, m.chatId, m.fromName);
       return;
     }
 
@@ -991,6 +1114,13 @@ export class TgAgent {
   private async newSession(by?: string): Promise<void> {
     const old = this.sessionID;
     if (old) {
+      const oldInfo = await this.ctx.session.get({ sessionID: old }).catch(() => undefined);
+      await this.rememberSession(old, {
+        createdAt: oldInfo?.time?.created,
+        title: oldInfo?.title,
+      });
+      const oldTurn = this.turns.get(old);
+      if (oldTurn) this.stopTyping(oldTurn);
       try {
         await this.ctx.session.interrupt({ sessionID: old });
       } catch {
@@ -1002,7 +1132,11 @@ export class TgAgent {
     try {
       const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
       await this.switchAgent(created.id);
-      await this.saveSession(created.id);
+      await this.saveSession(created.id, {
+        createdAt: created.time?.created,
+        title: created.title ?? this.cfg.sessionTitle,
+        label: "создана /new",
+      });
       const note = [
         "**🆕 Сессия агента пересоздана**",
         by ? `_Инициатор: ${mdSafeText(by)}_` : "",
@@ -1016,6 +1150,88 @@ export class TgAgent {
     } catch (e) {
       this.warn("new session failed:", describeError(e));
     }
+  }
+
+  /** `/resume [ses_id|prefix]` — switch this.sessionID back to an existing OpenCode session. */
+  private async resumeSession(rawArg: string, chatId: number, by?: string): Promise<void> {
+    await this.loadSessionHistory();
+    const arg = rawArg.trim().replace(/^`+|`+$/g, "").trim();
+    const live = await this.fetchOpenCodeSessions().catch(() => []);
+    let target: string | undefined;
+    let info: any;
+
+    if (!arg) {
+      const merged = mergeSessionLists(live, this.sessions, this.sessionID, SESSION_HISTORY_LIMIT + 1);
+      const prev = merged.find((s) => s.id !== this.sessionID) ?? this.sessions.find((s) => s.id !== this.sessionID);
+      if (!prev) {
+        await this.sendText(chatId, formatNoPreviousSessionMd());
+        return;
+      }
+      target = prev.id;
+    } else {
+      const known = [
+        ...new Set([
+          ...live.map((s) => s.id),
+          ...this.sessions.map((s) => s.id),
+          ...(this.sessionID ? [this.sessionID] : []),
+        ]),
+      ];
+      const res = resolveSessionArg(arg, known);
+      if (res.kind === "ambiguous") {
+        await this.sendText(chatId, formatSessionAmbiguousMd(arg, res.ids));
+        return;
+      }
+      if (res.kind === "match") {
+        target = res.id;
+      } else {
+        // Not in local lists: still accept any existing OpenCode session id.
+        const tries = arg.toLowerCase().startsWith("ses_") ? [arg] : [arg, `ses_${arg}`];
+        for (const cand of tries) {
+          const got = await this.ctx.session.get({ sessionID: cand }).catch(() => undefined);
+          if (got) {
+            target = cand;
+            info = got;
+            break;
+          }
+        }
+        if (!target) {
+          await this.sendText(chatId, formatSessionNotFoundMd(arg));
+          return;
+        }
+      }
+    }
+
+    if (!info) info = await this.ctx.session.get({ sessionID: target }).catch(() => undefined);
+    if (!info) {
+      await this.sendText(chatId, formatSessionNotFoundMd(target));
+      return;
+    }
+    if (target === this.sessionID) {
+      await this.rememberSession(target, { createdAt: info.time?.created, title: info.title, label: "текущая" });
+      await this.sendText(chatId, formatSessionAlreadyCurrentMd(target));
+      return;
+    }
+    const old = this.sessionID;
+    if (old) {
+      const oldInfo = await this.ctx.session.get({ sessionID: old }).catch(() => undefined);
+      await this.rememberSession(old, { createdAt: oldInfo?.time?.created, title: oldInfo?.title });
+      const oldTurn = this.turns.get(old);
+      if (oldTurn) this.stopTyping(oldTurn);
+      try {
+        await this.ctx.session.interrupt({ sessionID: old });
+      } catch {
+        // ignore
+      }
+      this.turns.delete(old);
+      this.queues.delete(old);
+    }
+    await this.switchAgent(target);
+    await this.saveSession(target, {
+      createdAt: info.time?.created,
+      title: info.title,
+      label: "переключена",
+    });
+    await this.sendText(chatId, formatSessionSwitchedMd(target, { by, previousId: old }));
   }
 
   private async switchAgent(sessionID: string): Promise<void> {
@@ -1039,7 +1255,11 @@ export class TgAgent {
     }
     const created = await this.ctx.session.create({ title: this.cfg.sessionTitle });
     await this.switchAgent(created.id);
-    await this.saveSession(created.id);
+    await this.saveSession(created.id, {
+      createdAt: created.time?.created,
+      title: created.title ?? this.cfg.sessionTitle,
+      label: "создана",
+    });
     return created.id;
   }
 
@@ -1093,6 +1313,7 @@ export class TgAgent {
       reactionMessages: [{ chatId: item.origin.chatId, messageId: item.origin.messageId }],
     };
     this.turns.set(sessionID, turn);
+    await this.touchSession(sessionID);
     await this.applyReaction(item.origin.chatId, item.origin.messageId, "👀");
     this.startTyping(turn);
     try {

@@ -14,6 +14,7 @@ function makeHarness() {
     apiBase: "https://api.telegram.org",
     chatIDs: [],
     sessionTitle: "Test Agent",
+    sessionsDb: join(dir, "opencode.db"),
     archiveFile: join(dir, "archive.jsonl"),
     mediaDir: join(dir, "media"),
     keepAliveMs: 45 * 60_000,
@@ -108,6 +109,9 @@ function makeHarness() {
   const permReplies: any[] = [];
   const formReplies: any[] = [];
   const synthetics: any[] = [];
+  const knownSessions = new Set<string>(["s1"]);
+  const interrupts: string[] = [];
+  const switches: string[] = [];
   let sessionCounter = 0;
   const ctx: any = {
     storage: {
@@ -121,19 +125,28 @@ function makeHarness() {
     },
     session: {
       async get({ sessionID }: any) {
-        if (sessionID === "s1") return { id: "s1" };
+        if (knownSessions.has(sessionID)) {
+          const t = Date.now();
+          return { id: sessionID, title: "Test Agent", time: { created: t - 1000, updated: t } };
+        }
         throw new Error("not found");
       },
       async create({ title }: any) {
         const id = ++sessionCounter === 1 ? "s1" : `s${sessionCounter}`;
-        return { id, title };
+        knownSessions.add(id);
+        const t = Date.now();
+        return { id, title, time: { created: t, updated: t } };
       },
       async prompt(input: any) {
         prompts.push(input);
         return {};
       },
-      async switchAgent() {},
-      async interrupt() {},
+      async switchAgent(input: any) {
+        switches.push(input?.sessionID);
+      },
+      async interrupt(input: any) {
+        interrupts.push(input?.sessionID);
+      },
       async remove() {},
       async synthetic(input: any) {
         synthetics.push(input);
@@ -172,7 +185,7 @@ function makeHarness() {
     ...extra,
   });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, archive, msg, cleanup };
+  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, knownSessions, interrupts, switches, archive, msg, cleanup };
 }
 
 test("approved chat message triggers one session; replies go only through tools", async () => {
@@ -1310,8 +1323,9 @@ test("setupBotInfo registers bot command menu via setMyCommands with Russian des
     const call = h.botCalls.find((c) => c.method === "setMyCommands");
     assert.ok(call, "setMyCommands must be called after getMe");
     const cmds = call!.params.commands as Array<{ command: string; description: string }>;
-    assert.deepEqual(cmds.map((c) => c.command), ["start", "help", "new", "chats", "pending"]);
+    assert.deepEqual(cmds.map((c) => c.command), ["start", "help", "new", "sessions", "resume", "chats", "pending"]);
     assert.equal(cmds.find((c) => c.command === "new")!.description, "Пересоздать сессию агента");
+    assert.equal(cmds.find((c) => c.command === "sessions")!.description, "Список последних сессий бота");
     assert.equal(cmds.find((c) => c.command === "chats")!.description, "Список одобренных чатов");
     assert.equal(cmds.find((c) => c.command === "pending")!.description, "Заявки на доступ");
     assert.equal(cmds.find((c) => c.command === "help")!.description, "Справка по командам");
@@ -1477,6 +1491,139 @@ test("bot commands render pretty Markdown->HTML with escaping and hints", async 
     assert.match(announcement.text, /<i>Инициатор: Vasya<\/i>/);
     assert.match(announcement.text, /Новая сессия: <code>s\d+<\/code>/);
     assert.match(announcement.text, /<i>Все одобренные чаты теперь работают в новой сессии\.<\/i>/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("/sessions lists bot sessions and /resume switches back after /new", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(200, 20, "привет"));
+    assert.equal(h.agent.sessionID, "s1");
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    await h.agent.handleMessage(h.msg(200, 21, "/sessions"));
+    let m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /<b>🗂 Сессии бота<\/b>/);
+    assert.match(m.text, /<code>s1<\/code> · <i>текущая<\/i>/);
+    assert.match(m.text, /\/resume/);
+
+    await h.agent.handleMessage(h.msg(200, 22, "/new"));
+    assert.equal(h.agent.sessionID, "s2");
+    await h.agent.handleMessage(h.msg(200, 23, "/sessions"));
+    m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /<code>s2<\/code> · <i>текущая<\/i>/);
+    assert.match(m.text, /<code>s1<\/code>/);
+    assert.ok(m.text.indexOf("<code>s2</code>") < m.text.indexOf("<code>s1</code>"), "current/newest first");
+
+    // active turn/queue on s2 must be interrupted and cleared on /resume
+    await h.agent.handleMessage(h.msg(-100, 24, "задача в s2"));
+    await h.agent.handleMessage(h.msg(200, 25, "в очереди"));
+    assert.equal(h.agent.turns.has("s2"), true);
+    assert.equal(h.agent.queues.has("s2"), true);
+    const intBefore = h.interrupts.length;
+    await h.agent.handleMessage(h.msg(200, 26, "/resume s1"));
+    assert.equal(h.agent.sessionID, "s1");
+    assert.ok(h.interrupts.slice(intBefore).includes("s2"));
+    assert.equal(h.agent.turns.has("s2"), false);
+    assert.equal(h.agent.queues.has("s2"), false);
+    assert.equal(h.ctx.storage.map.get("tg.session"), "s1");
+    const switched = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(switched.text, /<b>🔁 Сессия переключена<\/b>/);
+    assert.match(switched.text, /<i>Инициатор: Vasya<\/i>/);
+    assert.match(switched.text, /Текущая сессия: <code>s1<\/code>/);
+    assert.match(switched.text, /<i>Предыдущая: <code>s2<\/code><\/i>/);
+
+    // next message goes to the resumed session
+    await h.agent.handleMessage(h.msg(200, 27, "после возврата"));
+    assert.equal(h.prompts.at(-1).sessionID, "s1");
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+
+    // bare /resume picks the most recent non-current session (s2)
+    await h.agent.handleMessage(h.msg(200, 28, "/resume"));
+    assert.equal(h.agent.sessionID, "s2");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("/resume resolves prefixes (with/without ses_), reports ambiguity and not-found", async () => {
+  const h = makeHarness();
+  try {
+    for (const id of ["ses_aaa111", "ses_aaa222", "ses_bbb333"]) h.knownSessions.add(id);
+    h.agent.sessionID = "ses_aaa111";
+    await h.ctx.storage.set("tg.sessions", [
+      { id: "ses_aaa111", createdAt: 1000, lastUsedAt: 3000, title: "Telegram Agent" },
+      { id: "ses_aaa222", createdAt: 1000, lastUsedAt: 2000, title: "Telegram Agent" },
+      { id: "ses_bbb333", createdAt: 1000, lastUsedAt: 1000, title: "Telegram Agent" },
+    ]);
+
+    // ambiguous prefix leaves session untouched
+    await h.agent.handleMessage(h.msg(200, 30, "/resume ses_aaa"));
+    assert.equal(h.agent.sessionID, "ses_aaa111");
+    let m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /подходит к нескольким сессиям/);
+    assert.match(m.text, /<code>ses_aaa111<\/code>/);
+    assert.match(m.text, /<code>ses_aaa222<\/code>/);
+
+    // unique prefix without ses_
+    await h.agent.handleMessage(h.msg(200, 31, "/resume bbb"));
+    assert.equal(h.agent.sessionID, "ses_bbb333");
+    m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /Текущая сессия: <code>ses_bbb333<\/code>/);
+
+    // exact id with ses_ prefix
+    await h.agent.handleMessage(h.msg(200, 32, "/resume ses_aaa222"));
+    assert.equal(h.agent.sessionID, "ses_aaa222");
+
+    // unknown session: warning in chat, session stays
+    await h.agent.handleMessage(h.msg(200, 33, "/resume ses_nope"));
+    assert.equal(h.agent.sessionID, "ses_aaa222");
+    m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /⚠️ Сессия <code>ses_nope<\/code> не найдена\./);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("/sessions reads real OpenCode DB (session_v2) filtered by pilot directory/title", async () => {
+  const h = makeHarness();
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = join(h.cfg.archiveFile, "..", "opencode.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE session_v2 (
+      id text PRIMARY KEY, title text, directory text, parent_id text,
+      time_created integer NOT NULL, time_updated integer NOT NULL
+    )`);
+    const ins = db.prepare(
+      "INSERT INTO session_v2 (id, title, directory, parent_id, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const dir = h.ctx.location.directory;
+    ins.run("ses_bot_old", "Test Agent", dir, null, 1000, 2000);
+    ins.run("ses_bot_new", "Test Agent", dir, null, 1000, 4000);
+    ins.run("ses_child", "Test Agent", dir, "ses_bot_new", 1000, 9000);
+    ins.run("ses_other", "Other Project", "/elsewhere", null, 1000, 9000);
+    ins.run("ses_dir_extra", "Custom title", dir, null, 1000, 3000);
+    db.close();
+    h.agent.sessionID = "ses_bot_new";
+    h.knownSessions.add("ses_bot_new");
+
+    await h.agent.handleMessage(h.msg(200, 40, "/sessions"));
+    const m = h.sent.filter((s) => s.chatId === 200).at(-1)!;
+    assert.match(m.text, /<code>ses_bot_new<\/code> · <i>текущая<\/i> · <i>Test Agent<\/i>/);
+    assert.match(m.text, /<code>ses_dir_extra<\/code>/);
+    assert.match(m.text, /<code>ses_bot_old<\/code>/);
+    assert.ok(!m.text.includes("ses_child"), "subagent sessions must be excluded");
+    assert.ok(!m.text.includes("ses_other"), "other directories/other titles must be excluded");
+    assert.ok(m.text.indexOf("ses_bot_new") < m.text.indexOf("ses_dir_extra"));
+    assert.ok(m.text.indexOf("ses_dir_extra") < m.text.indexOf("ses_bot_old"));
+
+    // /resume can switch to a session known only from the real DB list
+    h.knownSessions.add("ses_bot_old");
+    await h.agent.handleMessage(h.msg(200, 41, "/resume bot_old"));
+    assert.equal(h.agent.sessionID, "ses_bot_old");
   } finally {
     h.cleanup();
   }

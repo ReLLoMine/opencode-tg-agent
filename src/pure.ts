@@ -1,4 +1,4 @@
-import type { Access, ArchivedMsg, FormField, Origin } from "./types.ts";
+import type { Access, ArchivedMsg, FormField, Origin, SessionRecord } from "./types.ts";
 
 export const MAX_MESSAGE_LEN = 4096;
 
@@ -17,6 +17,14 @@ export function mdSafeText(s: string): string {
     .trim();
 }
 
+/** Neutralize text placed inside an inline `code` span (ids must keep underscores). */
+export function mdCodeSafe(s: string): string {
+  return String(s ?? "")
+    .replace(/\r?\n/g, " ")
+    .replace(/`/g, "'")
+    .trim();
+}
+
 export const HELP_TEXT_MD = [
   "**🤖 Агент в Telegram**",
   "",
@@ -24,6 +32,8 @@ export const HELP_TEXT_MD = [
   "",
   "**Команды**",
   "• /new — пересоздать сессию агента для всех чатов",
+  "• /sessions — список последних сессий бота",
+  "• /resume <id> — вернуться к сессии (без id — предыдущая)",
   "• /chats — список одобренных чатов",
   "• /pending — заявки на доступ и их коды",
   "• /help — эта справка",
@@ -70,9 +80,108 @@ export const BOT_COMMANDS = [
   { command: "start", description: "Запустить бота" },
   { command: "help", description: "Справка по командам" },
   { command: "new", description: "Пересоздать сессию агента" },
+  { command: "sessions", description: "Список последних сессий бота" },
+  { command: "resume", description: "Вернуться к сессии (/resume <id> или предыдущая)" },
   { command: "chats", description: "Список одобренных чатов" },
   { command: "pending", description: "Заявки на доступ" },
 ] as const;
+
+function formatSessionTs(ms: number): string {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return "?";
+  return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
+export function formatSessionsMd(
+  sessions: SessionRecord[],
+  currentSessionId?: string,
+): string {
+  const lines = ["**🗂 Сессии бота**"];
+  if (sessions.length === 0) {
+    lines.push("", "_Сессий пока нет._", "", "_Новая сессия появится после первого сообщения или /new._");
+    return lines.join("\n");
+  }
+  lines.push(`_Всего: ${sessions.length}_`, "");
+  for (const s of sessions) {
+    const parts: string[] = [`\`${mdCodeSafe(s.id)}\``];
+    const tags: string[] = [];
+    if (s.id === currentSessionId) tags.push("_текущая_");
+    if (s.label && s.label !== s.title) tags.push(`_${mdSafeText(s.label)}_`);
+    if (tags.length > 0) parts.push(tags.join(" · "));
+    if (s.title) parts.push(`_${mdSafeText(s.title)}_`);
+    if (typeof s.createdAt === "number" && Number.isFinite(s.createdAt) && s.createdAt > 0) {
+      parts.push(`создана ${formatSessionTs(s.createdAt)}`);
+    }
+    if (
+      typeof s.lastUsedAt === "number" &&
+      Number.isFinite(s.lastUsedAt) &&
+      s.lastUsedAt > 0 &&
+      s.lastUsedAt !== s.createdAt
+    ) {
+      parts.push(`активность ${formatSessionTs(s.lastUsedAt)}`);
+    }
+    lines.push("• " + parts.join(" · "));
+  }
+  lines.push("", "_/resume `<id>` — переключиться на сессию · /resume — предыдущая сессия_");
+  return lines.join("\n");
+}
+
+export function formatSessionSwitchedMd(
+  id: string,
+  opts: { by?: string; previousId?: string } = {},
+): string {
+  const lines = ["**🔁 Сессия переключена**"];
+  if (opts.by) lines.push(`_Инициатор: ${mdSafeText(opts.by)}_`);
+  lines.push(`Текущая сессия: \`${mdCodeSafe(id)}\``);
+  if (opts.previousId) lines.push(`_Предыдущая: \`${mdCodeSafe(opts.previousId)}\`_`);
+  lines.push("", "_Все одобренные чаты теперь работают в этой сессии._");
+  return lines.join("\n");
+}
+
+export function formatSessionNotFoundMd(id: string): string {
+  return `⚠️ Сессия \`${mdCodeSafe(id)}\` не найдена.`;
+}
+
+export function formatSessionAlreadyCurrentMd(id: string): string {
+  return `ℹ️ Сессия \`${mdCodeSafe(id)}\` уже текущая.`;
+}
+
+export function formatNoPreviousSessionMd(): string {
+  return "⚠️ Нет предыдущей сессии для возврата. Список сессий: /sessions";
+}
+
+export function formatSessionAmbiguousMd(input: string, ids: string[]): string {
+  const lines = [
+    `⚠️ Префикс \`${mdCodeSafe(input)}\` подходит к нескольким сессиям:`,
+    ...ids.map((id) => `• \`${mdCodeSafe(id)}\``),
+    "",
+    "_Укажите более длинный префикс или полный id._",
+  ];
+  return lines.join("\n");
+}
+
+/** Resolve a `/resume` argument against known session ids: exact (with/without `ses_`) or unique prefix. */
+export function resolveSessionArg(
+  input: string,
+  ids: string[],
+): { kind: "match"; id: string } | { kind: "ambiguous"; ids: string[] } | { kind: "none" } {
+  const q = input.trim().replace(/^`+|`+$/g, "").trim().toLowerCase();
+  if (!q) return { kind: "none" };
+  const uniq = [...new Set(ids)];
+  const exact = uniq.filter((id) => {
+    const l = id.toLowerCase();
+    return l === q || l === `ses_${q}`;
+  });
+  if (exact.length === 1) return { kind: "match", id: exact[0] };
+  if (exact.length > 1) return { kind: "ambiguous", ids: exact };
+  const pref = uniq.filter((id) => {
+    const l = id.toLowerCase();
+    return l.startsWith(q) || l.startsWith(`ses_${q}`);
+  });
+  if (pref.length === 1) return { kind: "match", id: pref[0] };
+  if (pref.length > 1) return { kind: "ambiguous", ids: pref };
+  return { kind: "none" };
+}
 
 export function splitText(text: string, limit = MAX_MESSAGE_LEN): string[] {
   const trimmed = text.trim();

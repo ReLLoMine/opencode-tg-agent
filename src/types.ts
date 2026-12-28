@@ -10,6 +10,15 @@ export interface Access {
   lastUsed: number;
 }
 
+/** Entry in the bot's session history (ctx.storage key `tg.sessions`, newest first). */
+export interface SessionRecord {
+  id: string;
+  createdAt?: number;
+  lastUsedAt?: number;
+  title?: string;
+  label?: string;
+}
+
 export interface CardRef {
   chatId: ChatId;
   messageId: number;
