@@ -10,16 +10,29 @@ export interface TgResponse<T = any> {
   result?: T;
   error_code?: number;
   description?: string;
-  parameters?: { retry_after?: number };
+  parameters?: { retry_after?: number; migrate_to_chat_id?: number };
+}
+
+/** Return the new supergroup chat id when an error is a group->supergroup migration error. */
+export function telegramMigrationTarget(e: unknown): number | undefined {
+  if (!(e instanceof TelegramError)) return undefined;
+  const id = e.migrateToChatId;
+  if (typeof id !== "number" || !Number.isFinite(id) || id === 0) return undefined;
+  if (!/upgraded to a supergroup|migrated to a supergroup/i.test(e.message)) return undefined;
+  return id;
 }
 
 export class TelegramError extends Error {
   code: number;
+  description?: string;
   retryAfter?: number;
+  migrateToChatId?: number;
   constructor(method: string, res: TgResponse) {
     super(`${method}: ${res.error_code ?? "?"} ${res.description ?? "Telegram error"}`);
     this.code = res.error_code ?? 0;
+    this.description = res.description;
     this.retryAfter = res.parameters?.retry_after;
+    this.migrateToChatId = res.parameters?.migrate_to_chat_id;
   }
 }
 
@@ -263,6 +276,8 @@ export class TelegramApi {
       });
       return true;
     } catch (e) {
+      // Let the controller migrate and retry when the group was upgraded to a supergroup.
+      if (telegramMigrationTarget(e)) throw e;
       const detail = e instanceof Error ? e.message : String(e);
       console.warn(`[tg-agent] setMessageReaction failed for ${chatId}:${messageId} (${emoji || "clear"}): ${detail}`);
       return false;

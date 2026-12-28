@@ -597,3 +597,26 @@ test("allowed reaction emoji helper: canonical list and variation-selector norma
   assert.equal(canonicalAllowedReaction("😂"), undefined);
   assert.equal(canonicalAllowedReaction(""), undefined);
 });
+
+test("parseTgMessage extracts group->supergroup migration service fields", () => {
+  const up = parseTgMessage({
+    chat: { id: -5300076476, type: "group", title: "Old Group" },
+    from: { id: 7, first_name: "Vasya" },
+    message_id: 900,
+    date: 1,
+    migrate_to_chat_id: -1005905151819,
+  })!;
+  assert.ok(up);
+  assert.equal(up.chatId, -5300076476);
+  assert.equal(up.migrateToChatId, -1005905151819);
+  assert.equal(up.migrateFromChatId, undefined);
+  const down = parseTgMessage({
+    chat: { id: -1005905151819, type: "supergroup", title: "Old Group" },
+    message_id: 2,
+    date: 2,
+    migrate_from_chat_id: -5300076476,
+  })!;
+  assert.equal(down.chatId, -1005905151819);
+  assert.equal(down.migrateFromChatId, -5300076476);
+  assert.equal(down.migrateToChatId, undefined);
+});

@@ -285,6 +285,8 @@ export interface InboundMessage {
   pollId?: string;
   forwardFrom?: string;
   threadId?: number;
+  migrateToChatId?: number;
+  migrateFromChatId?: number;
   edited: boolean;
 }
 
@@ -647,6 +649,12 @@ export function parseTgMessage(msg: any, edited = false): InboundMessage | null 
     pollId,
     forwardFrom,
     threadId: msg.message_thread_id,
+    ...(typeof msg.migrate_to_chat_id === "number" && Number.isFinite(msg.migrate_to_chat_id)
+      ? { migrateToChatId: msg.migrate_to_chat_id }
+      : {}),
+    ...(typeof msg.migrate_from_chat_id === "number" && Number.isFinite(msg.migrate_from_chat_id)
+      ? { migrateFromChatId: msg.migrate_from_chat_id }
+      : {}),
     edited,
   };
 }

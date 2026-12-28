@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
-import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
+import { TelegramApi, TelegramError, telegramMigrationTarget, type InlineKeyboard } from "./telegram.ts";
 import {
   ALLOWED_REACTION_EMOJIS,
   API_RESULT_MAX_CHARS,
@@ -360,6 +360,95 @@ export class TgAgent {
     await this.ctx.storage.set(this.kk(K_OFFSET), this.offset).catch((e: unknown) => this.warn("save offset", e));
   }
 
+  /** Move an approved access entry / pending request from an old group id to the upgraded supergroup id. */
+  private async migrateChat(
+    oldChatId: number,
+    newChatId: number,
+    opts: { title?: string; reason?: string } = {},
+  ): Promise<Access | undefined> {
+    if (
+      !Number.isFinite(oldChatId) ||
+      !Number.isFinite(newChatId) ||
+      oldChatId === newChatId
+    ) {
+      return undefined;
+    }
+    const oldKey = String(oldChatId);
+    const newKey = String(newChatId);
+    const old = this.access[oldKey];
+    const existing = this.access[newKey];
+    let changed = false;
+    let migrated: Access | undefined;
+
+    if (old) {
+      old.chatId = newChatId;
+      if (old.kind === "group") old.kind = "supergroup";
+      if (!old.title && opts.title) old.title = opts.title;
+      if (existing) {
+        // The new supergroup may already have an approved entry (e.g. duplicate old record):
+        // keep the existing entry but ensure alias/title are preserved and drop the stale one.
+        const merged: Access = {
+          ...old,
+          ...existing,
+          chatId: newChatId,
+          kind: existing.kind === "group" ? "supergroup" : existing.kind,
+          alias: existing.alias || old.alias,
+          title: existing.title ?? old.title ?? opts.title,
+        };
+        this.access[newKey] = merged;
+        migrated = merged;
+      } else {
+        this.access[newKey] = old;
+        migrated = old;
+      }
+      delete this.access[oldKey];
+      // Update in-flight origins so subsequent replies/cleanup target the new supergroup id.
+      for (const turn of this.turns.values()) {
+        if (turn.origin.chatId === oldChatId) turn.origin.chatId = newChatId;
+      }
+      for (const queue of this.queues.values()) {
+        for (const item of queue) if (item.origin.chatId === oldChatId) item.origin.chatId = newChatId;
+      }
+      changed = true;
+      this.log(
+        `chat migrated: ${oldChatId} -> ${newChatId} (alias=${migrated.alias}, title=${migrated.title ?? "—"})` +
+          `${existing ? " [merged with existing]" : ""}${opts.reason ? `, reason=${opts.reason}` : ""}`,
+      );
+    }
+
+    const oldPending = this.pending[oldKey];
+    if (oldPending) {
+      delete this.pending[oldKey];
+      changed = true;
+      if (oldPending.cards?.length) await this.deleteCards(oldPending.cards);
+      this.log(`pending migrated/cleaned: ${oldChatId} -> ${newChatId} (code=${oldPending.code})`);
+    }
+
+    if (changed) {
+      await this.saveAccess();
+      if (oldPending) await this.savePending();
+    }
+    if (oldPending && !this.access[newKey] && !this.pending[newKey]) {
+      await this.requestAccess({ id: newChatId, type: "supergroup", title: opts.title ?? oldPending.title });
+    }
+    return migrated;
+  }
+
+  /** Run a chat-scoped Bot API call; on "upgraded to a supergroup" migrate access and retry on the new id. */
+  private async withChatMigration<T>(
+    chatId: number,
+    call: (chatId: number) => Promise<T>,
+  ): Promise<{ result: T; chatId: number }> {
+    try {
+      return { result: await call(chatId), chatId };
+    } catch (e) {
+      const newChatId = telegramMigrationTarget(e);
+      if (newChatId === undefined || newChatId === chatId) throw e;
+      await this.migrateChat(chatId, newChatId, { reason: "send error: upgraded to supergroup" });
+      return { result: await call(newChatId), chatId: newChatId };
+    }
+  }
+
   private async loadSessionHistory(): Promise<SessionRecord[]> {
     const raw = await this.ctx.storage.get(this.kk(K_SESSIONS)).catch(() => undefined);
     if (raw === undefined) return this.sessions;
@@ -699,6 +788,22 @@ export class TgAgent {
   private async handleMessage(raw: any): Promise<void> {
     const m = parseTgMessage(raw);
     if (!m) return;
+    // Service message about group -> supergroup upgrade (from old group: migrate_to_chat_id;
+    // from new supergroup: migrate_from_chat_id). Never wake the agent; update access/pending only.
+    if (m.migrateToChatId !== undefined) {
+      await this.migrateChat(m.chatId, m.migrateToChatId, {
+        title: m.chatTitle,
+        reason: "service message migrate_to_chat_id",
+      });
+      return;
+    }
+    if (m.migrateFromChatId !== undefined) {
+      await this.migrateChat(m.migrateFromChatId, m.chatId, {
+        title: m.chatTitle,
+        reason: "service message migrate_from_chat_id",
+      });
+      return;
+    }
     if (!this.isApproved(m.chatId)) {
       // Other bots never create access requests for unknown chats.
       if (m.fromIsBot) return;
@@ -839,13 +944,16 @@ export class TgAgent {
    * (a newer reaction must not be removed by an old timer) and optionally schedules one.
    */
   private async applyReaction(chatId: number, messageId: number, emoji: string, clearAfterMs?: number): Promise<boolean> {
-    const key = `${chatId}:${messageId}`;
+    let key = `${chatId}:${messageId}`;
     const prev = this.reactionTimers.get(key);
     if (prev) {
       clearTimeout(prev.timer);
       this.reactionTimers.delete(key);
     }
-    const ok = await this.api.setReaction(chatId, messageId, emoji);
+    const applied = await this.withChatMigration(chatId, (id) => this.api.setReaction(id, messageId, emoji));
+    const ok = applied.result;
+    const effectiveChatId = applied.chatId;
+    if (ok && effectiveChatId !== chatId) key = `${effectiveChatId}:${messageId}`;
     if (!ok) {
       // Do not update bookkeeping/status state: the old reaction (e.g. 👀) is still on the message
       // and finishTurn/stop will clear it as usual.
@@ -855,7 +963,7 @@ export class TgAgent {
     this.currentReaction.set(key, emoji);
     if (emoji && clearAfterMs && clearAfterMs > 0) {
       const token = ++this.reactionToken;
-      const timer = setTimeout(() => void this.clearPassReaction(chatId, messageId, token), clearAfterMs);
+      const timer = setTimeout(() => void this.clearPassReaction(effectiveChatId, messageId, token), clearAfterMs);
       timer.unref?.();
       this.reactionTimers.set(key, { timer, token });
     }
@@ -869,8 +977,8 @@ export class TgAgent {
     this.reactionTimers.delete(key);
     if (this.agentReactionKeys.has(key)) return;
     if (this.currentReaction.get(key) !== this.cfg.passReactionEmoji) return;
-    const ok = await this.api.setReaction(chatId, messageId, "");
-    if (ok) this.currentReaction.set(key, "");
+    const cleared = await this.withChatMigration(chatId, (id) => this.api.setReaction(id, messageId, ""));
+    if (cleared.result) this.currentReaction.set(key, "");
     else this.warn(`failed to clear pass reaction on ${key}`);
   }
 
@@ -1696,45 +1804,55 @@ export class TgAgent {
     chatId: number,
     raw: string,
     opts: { replyTo?: number; markdown?: boolean; threadId?: number; quote?: string } = {},
-  ): Promise<number> {
+  ): Promise<{ messageId: number; chatId: number }> {
     const useMd = opts.markdown !== false;
+    let effectiveChatId = chatId;
     if (useMd) {
       try {
-        const sent = await this.api.sendMessage(chatId, markdownToHtml(raw), {
-          replyTo: opts.replyTo,
-          quote: opts.quote,
-          threadId: opts.threadId,
-          parseMode: "HTML",
-        });
-        this.appendOutbound(chatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
-        return sent.message_id;
+        const res = await this.withChatMigration(effectiveChatId, (id) =>
+          this.api.sendMessage(id, markdownToHtml(raw), {
+            replyTo: opts.replyTo,
+            quote: opts.quote,
+            threadId: opts.threadId,
+            parseMode: "HTML",
+          }),
+        );
+        effectiveChatId = res.chatId;
+        const sent = res.result;
+        this.appendOutbound(effectiveChatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
+        return { messageId: sent.message_id, chatId: effectiveChatId };
       } catch (e) {
         // fall through to plain text for entity/parse errors only
-        if (!(e instanceof TelegramError)) throw e;
+        if (telegramMigrationTarget(e) || !(e instanceof TelegramError)) throw e;
       }
     }
-    const sent = await this.api.sendMessage(chatId, raw, {
-      replyTo: opts.replyTo,
-      quote: opts.quote,
-      threadId: opts.threadId,
-    });
-    this.appendOutbound(chatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
-    return sent.message_id;
+    const res = await this.withChatMigration(effectiveChatId, (id) =>
+      this.api.sendMessage(id, raw, {
+        replyTo: opts.replyTo,
+        quote: opts.quote,
+        threadId: opts.threadId,
+      }),
+    );
+    effectiveChatId = res.chatId;
+    const sent = res.result;
+    this.appendOutbound(effectiveChatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
+    return { messageId: sent.message_id, chatId: effectiveChatId };
   }
 
   private async sendText(chatId: number, text: string, replyTo?: number, threadId?: number, quote?: string): Promise<number[]> {
     const ids: number[] = [];
+    let effectiveChatId = chatId;
     for (const [i, chunk] of splitText(text, 3500).entries()) {
       try {
-        ids.push(
-          await this.sendOne(chatId, chunk, {
-            replyTo: i === 0 ? replyTo : undefined,
-            quote: i === 0 ? quote : undefined,
-            threadId,
-          }),
-        );
+        const res = await this.sendOne(effectiveChatId, chunk, {
+          replyTo: i === 0 ? replyTo : undefined,
+          quote: i === 0 ? quote : undefined,
+          threadId,
+        });
+        effectiveChatId = res.chatId;
+        ids.push(res.messageId);
       } catch (e) {
-        this.warn(`sendMessage to ${chatId} failed:`, describeError(e));
+        this.warn(`sendMessage to ${effectiveChatId} failed:`, describeError(e));
         break;
       }
     }
@@ -1970,16 +2088,20 @@ export class TgAgent {
       for (const t of targets) {
         try {
           const threadId = this.threadFor(t, input?.thread);
-          const sent = await this.api.sendMediaGroup(
-            t.chatId,
-            items.map((it, i) => ({
-              kind: it.kind,
-              filename: it.filename,
-              bytes: it.bytes,
-              ...(i === 0 && caption ? { caption: markdownToHtml(caption) } : {}),
-            })),
-            threadId,
+          const sentRes = await this.withChatMigration(t.chatId, (id) =>
+            this.api.sendMediaGroup(
+              id,
+              items.map((it, i) => ({
+                kind: it.kind,
+                filename: it.filename,
+                bytes: it.bytes,
+                ...(i === 0 && caption ? { caption: markdownToHtml(caption) } : {}),
+              })),
+              threadId,
+            ),
           );
+          t.chatId = sentRes.chatId;
+          const sent = sentRes.result;
           sent.forEach((msg: any, i: number) => {
             this.appendOutbound(t.chatId, msg.message_id, i === 0 && caption ? caption : `[file ${items[i]?.filename ?? ""}]`, {
               mediaPath: items[i]?.path,
@@ -2007,13 +2129,17 @@ export class TgAgent {
       try {
         const threadId = this.threadFor(t, input?.thread);
         const cap = caption ? markdownToHtml(caption) : undefined;
-        const sent = isSticker
-          ? await this.api.sendSticker(t.chatId, { filename: name, bytes: new Uint8Array(bytes) }, threadId, input?.replyTo)
-          : isVoice
-            ? await this.api.sendVoice(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
-            : isPhoto
-              ? await this.api.sendPhoto(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
-              : await this.api.sendDocument(t.chatId, name, new Uint8Array(bytes), cap, threadId, input?.replyTo);
+        const sentRes = await this.withChatMigration(t.chatId, (id) =>
+          isSticker
+            ? this.api.sendSticker(id, { filename: name, bytes: new Uint8Array(bytes) }, threadId, input?.replyTo)
+            : isVoice
+              ? this.api.sendVoice(id, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+              : isPhoto
+                ? this.api.sendPhoto(id, name, new Uint8Array(bytes), cap, threadId, input?.replyTo)
+                : this.api.sendDocument(id, name, new Uint8Array(bytes), cap, threadId, input?.replyTo),
+        );
+        t.chatId = sentRes.chatId;
+        const sent = sentRes.result;
         this.appendOutbound(t.chatId, sent.message_id, isSticker ? `[sticker ${name}]` : caption ?? `[file ${name}]`, {
           mediaPath: path,
           threadId,
@@ -2340,7 +2466,11 @@ export class TgAgent {
     for (const t of targets) {
       try {
         const threadId = this.threadFor(t, input?.thread);
-        const sent = await this.api.sendSticker(t.chatId, { fileId }, threadId, input?.replyTo);
+        const sentRes = await this.withChatMigration(t.chatId, (id) =>
+          this.api.sendSticker(id, { fileId }, threadId, input?.replyTo),
+        );
+        t.chatId = sentRes.chatId;
+        const sent = sentRes.result;
         this.appendOutbound(t.chatId, sent.message_id, `[${label}]`, { threadId, replyTo: input?.replyTo });
         if (turn) turn.sent.push({ chatId: t.chatId, text: `[${label}]` });
         results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
@@ -2360,10 +2490,16 @@ export class TgAgent {
     if (!text.trim()) throw new Error("text is required");
     const target = this.resolveHistoryChat(input?.chat);
     try {
-      await this.api.editMessageText(target.chatId, messageId, markdownToHtml(text), undefined, "HTML");
+      const res = await this.withChatMigration(target.chatId, (id) =>
+        this.api.editMessageText(id, messageId, markdownToHtml(text), undefined, "HTML"),
+      );
+      target.chatId = res.chatId;
     } catch (e) {
       if (!(e instanceof TelegramError)) throw e;
-      await this.api.editMessageText(target.chatId, messageId, text);
+      const res = await this.withChatMigration(target.chatId, (id) =>
+        this.api.editMessageText(id, messageId, text),
+      );
+      target.chatId = res.chatId;
     }
     this.archive.append({
       chatId: target.chatId,
@@ -2382,7 +2518,8 @@ export class TgAgent {
     if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
     const target = this.resolveHistoryChat(input?.chat);
     try {
-      await this.api.deleteMessage(target.chatId, messageId);
+      const res = await this.withChatMigration(target.chatId, (id) => this.api.deleteMessage(id, messageId));
+      target.chatId = res.chatId;
     } catch (e) {
       throw new Error(
         `Не удалось удалить сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}. ` +
@@ -2424,7 +2561,7 @@ export class TgAgent {
     }
     const chatArg = input?.chat && String(input.chat).trim() ? input.chat : (input?.to ?? input?.chat);
     const target = this.resolveHistoryChat(chatArg);
-    const key = `${target.chatId}:${messageId}`;
+    let key = `${target.chatId}:${messageId}`;
     const prev = this.currentReaction.get(key) ?? "";
     const ok = await this.applyReaction(target.chatId, messageId, emoji);
     if (!ok) {
@@ -2434,6 +2571,7 @@ export class TgAgent {
           "Telegram отклонил setMessageReaction (подробности в логе). Статус-реакции (👀 и т.п.) снимаются как обычно.",
       );
     }
+    key = `${target.chatId}:${messageId}`;
     if (emoji) this.agentReactionKeys.add(key);
     else this.agentReactionKeys.delete(key);
     const added = emoji && emoji !== prev ? [emoji] : [];

@@ -80,6 +80,14 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   (`channel_post`) поддерживаются для одобренных чатов-kind `channel`. `addressed` — по
   обычным правилам (в группе без mention/reply при `groupPolicy: "addressed"` событие
   только в архив).
+- **Миграция группы в супергруппу**: service-сообщение с `migrate_to_chat_id` (или
+  `migrate_from_chat_id` в новой супергруппе) переносит одобренную запись `access` на новый
+  `chat_id`, сохраняя `alias`/`title` (kind → `supergroup`), удаляет старую запись, чистит
+  старый `pending` и его карточки (при необходимости создаёт новую заявку уже для
+  супергруппы) и пишет лог `chat migrated: old -> new`. Если отправка (`sendMessage`,
+  `sendSticker`, медиа, edit/delete/reaction) падает с `group chat was upgraded to a
+  supergroup chat` и `parameters.migrate_to_chat_id`, запись мигрирует автоматически и
+  вызов повторяется уже на новом `chat_id`.
 - **Форум-топики**: `threadId` пробрасывается в промпт (`thread_id=…`), в архив и в исходящие
   (`message_thread_id` у `telegram_send`/`send_file`; по умолчанию — топик origin);
   `telegram_history`/`telegram_search` умеют фильтровать `thread`.

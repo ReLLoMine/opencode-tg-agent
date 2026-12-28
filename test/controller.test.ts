@@ -2042,3 +2042,181 @@ test("TelegramApi.setReaction returns bool and logs setMessageReaction failures"
     console.warn = origWarn;
   }
 });
+
+test("migration service message moves approved access to supergroup, preserves alias/title and logs", async () => {
+  const h = makeHarness();
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: any[]) => logs.push(args.join(" "));
+  try {
+    const oldId = -5300076476;
+    const newId = -1005905151819;
+    h.agent.access[String(oldId)] = {
+      chatId: oldId,
+      kind: "group",
+      title: "Шизофрения",
+      alias: "шизофрения",
+      approvedBy: 990787043,
+      approvedAt: 100,
+      lastUsed: 200,
+    };
+    await h.agent.handleMessage({
+      chat: { id: oldId, type: "group", title: "Шизофрения" },
+      from: { id: 7, is_bot: false, first_name: "Vasya" },
+      message_id: 900,
+      date: Math.floor(Date.now() / 1000),
+      migrate_to_chat_id: newId,
+    });
+    assert.equal(h.agent.access[String(oldId)], undefined, "old access entry removed");
+    const moved = h.agent.access[String(newId)];
+    assert.ok(moved, "new access entry present");
+    assert.equal(moved.chatId, newId);
+    assert.equal(moved.alias, "шизофрения");
+    assert.equal(moved.title, "Шизофрения");
+    assert.equal(moved.kind, "supergroup");
+    assert.equal(moved.approvedBy, 990787043);
+    assert.equal(h.prompts.length, 0, "migration service message must not wake the agent");
+    const stored = (await h.ctx.storage.get("tg.access")) as Record<string, any>;
+    assert.ok(stored[String(newId)]);
+    assert.equal(stored[String(oldId)], undefined);
+    assert.ok(logs.some((l) => l.includes(`chat migrated: ${oldId} -> ${newId}`)), "migration logged");
+
+    // reverse service message (migrate_from_chat_id in the new supergroup) also migrates
+    const old2 = -5300076477;
+    const new2 = -1005905151820;
+    h.agent.access[String(old2)] = {
+      chatId: old2,
+      kind: "group",
+      title: "Backup",
+      alias: "backup",
+      approvedAt: 1,
+      lastUsed: 2,
+    };
+    await h.agent.handleMessage({
+      chat: { id: new2, type: "supergroup", title: "Backup" },
+      message_id: 2,
+      date: Math.floor(Date.now() / 1000),
+      migrate_from_chat_id: old2,
+    });
+    assert.equal(h.agent.access[String(old2)], undefined);
+    assert.equal(h.agent.access[String(new2)]?.alias, "backup");
+    assert.equal(h.agent.access[String(new2)]?.kind, "supergroup");
+  } finally {
+    console.log = origLog;
+    h.cleanup();
+  }
+});
+
+test("migration service message cleans old pending + cards and re-requests access in the new supergroup", async () => {
+  const h = makeHarness();
+  try {
+    const oldId = -5300076480;
+    const newId = -1005905151830;
+    h.agent.pending[String(oldId)] = {
+      chatId: oldId,
+      kind: "group",
+      title: "Pending Group",
+      code: "4321",
+      requestedAt: 1,
+      cards: [{ chatId: 200, messageId: 900 }],
+    };
+    await h.agent.handleMessage({
+      chat: { id: oldId, type: "group", title: "Pending Group" },
+      from: { id: 7, is_bot: false, first_name: "Vasya" },
+      message_id: 901,
+      date: Math.floor(Date.now() / 1000),
+      migrate_to_chat_id: newId,
+    });
+    assert.equal(h.agent.pending[String(oldId)], undefined, "old pending removed");
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === 900), "old pending card deleted");
+    const migratedPending = h.agent.pending[String(newId)];
+    assert.ok(migratedPending, "new pending access request created");
+    assert.equal(migratedPending.chatId, newId);
+    assert.equal(migratedPending.kind, "supergroup");
+    assert.equal(migratedPending.title, "Pending Group");
+    assert.notEqual(migratedPending.code, "4321");
+    assert.ok(h.sent.some((m) => m.chatId === newId && /Заявка на доступ/.test(m.text)));
+    assert.equal(h.prompts.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("send errors 'upgraded to a supergroup' migrate access and retry sendSticker/sendMessage on new chat id", async () => {
+  const h = makeHarness();
+  try {
+    // 1) sendSticker migration
+    const oldA = -5300076476;
+    const newA = -1005905151819;
+    h.agent.access[String(oldA)] = {
+      chatId: oldA,
+      kind: "group",
+      title: "Legacy Sticker",
+      alias: "legacy_sticker",
+      approvedAt: 1,
+      lastUsed: 2,
+    };
+    const origSticker = h.api.sendSticker;
+    let stickerFailedOld = false;
+    h.api.sendSticker = async (chatId: number, spec: any, threadId?: number, replyTo?: number) => {
+      if (chatId === oldA) {
+        stickerFailedOld = true;
+        throw new TelegramError("sendSticker", {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: group chat was upgraded to a supergroup chat",
+          parameters: { migrate_to_chat_id: newA },
+        });
+      }
+      return origSticker(chatId, spec, threadId, replyTo);
+    };
+    const resSticker = await h.agent.toolSticker({ to: "legacy_sticker", sticker: "stk_retry" });
+    assert.ok(stickerFailedOld);
+    assert.match(resSticker, new RegExp(`legacy_sticker \\(chat_id ${newA}\\) message_id=`));
+    const stickerCall = h.media.filter((m) => m.kind === "sticker").at(-1)!;
+    assert.equal(stickerCall.chatId, newA);
+    assert.equal(stickerCall.spec.fileId, "stk_retry");
+    assert.equal(h.agent.access[String(oldA)], undefined);
+    assert.equal(h.agent.access[String(newA)]?.alias, "legacy_sticker");
+    assert.equal(h.agent.access[String(newA)]?.title, "Legacy Sticker");
+    assert.equal(h.agent.access[String(newA)]?.kind, "supergroup");
+    assert.ok(h.archive.read({ chatId: newA, limit: 100 }).some((m) => m.direction === "out" && m.text === "[стикер]"));
+
+    // 2) sendMessage migration (HTML path retried on new id)
+    const oldB = -5300076477;
+    const newB = -1005905151820;
+    h.agent.access[String(oldB)] = {
+      chatId: oldB,
+      kind: "group",
+      title: "Legacy Text",
+      alias: "legacy_text",
+      approvedAt: 1,
+      lastUsed: 2,
+    };
+    const origSend = h.api.sendMessage;
+    let messageFailedOld = false;
+    h.api.sendMessage = async (chatId: number, text: string, opts?: any) => {
+      if (chatId === oldB) {
+        messageFailedOld = true;
+        throw new TelegramError("sendMessage", {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: group chat was upgraded to a supergroup chat",
+          parameters: { migrate_to_chat_id: newB },
+        });
+      }
+      return origSend(chatId, text, opts);
+    };
+    const resText = await h.agent.toolSend({ to: "legacy_text", text: "**привет**" });
+    assert.ok(messageFailedOld);
+    assert.match(resText, new RegExp(`legacy_text \\(chat_id ${newB}\\) message_id=`));
+    const sentCall = h.sent.filter((m) => m.chatId === newB).at(-1)!;
+    assert.equal(sentCall.text, "<b>привет</b>");
+    assert.equal(h.agent.access[String(oldB)], undefined);
+    assert.equal(h.agent.access[String(newB)]?.alias, "legacy_text");
+    assert.equal(h.agent.access[String(newB)]?.kind, "supergroup");
+    assert.ok(h.archive.read({ chatId: newB, limit: 100 }).some((m) => m.direction === "out" && m.text === "**привет**"));
+  } finally {
+    h.cleanup();
+  }
+});
