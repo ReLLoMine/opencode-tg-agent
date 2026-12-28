@@ -1445,7 +1445,7 @@ export class TgAgent {
     const active = this.turns.get(sessionID);
     if (active) {
       if (active.origin.chatId === origin.chatId) {
-        await this.applyReaction(origin.chatId, origin.messageId, "👀");
+        await this.applyReaction(origin.chatId, origin.messageId, this.cfg.reactions.working);
         if (!active.reactionMessages.some((r) => r.chatId === origin.chatId && r.messageId === origin.messageId)) {
           active.reactionMessages.push({ chatId: origin.chatId, messageId: origin.messageId });
         }
@@ -1460,7 +1460,7 @@ export class TgAgent {
       queue.push({ origin, text, files });
       this.queues.set(sessionID, queue);
       // queued: no text notice — just an hourglass reaction; it becomes 👀 when the turn starts
-      await this.applyReaction(origin.chatId, origin.messageId, "⏳");
+      await this.applyReaction(origin.chatId, origin.messageId, this.cfg.reactions.queued);
       return;
     }
     await this.startTurn(sessionID, { origin, text, files });
@@ -1478,7 +1478,7 @@ export class TgAgent {
     };
     this.turns.set(sessionID, turn);
     await this.touchSession(sessionID);
-    await this.applyReaction(item.origin.chatId, item.origin.messageId, "👀");
+    await this.applyReaction(item.origin.chatId, item.origin.messageId, this.cfg.reactions.working);
     this.startTyping(turn);
     try {
       const payload: any = {
@@ -1559,7 +1559,7 @@ export class TgAgent {
         await finishReaction("");
         await this.sendText(chatId, "⏹ Прервано.", undefined, turn.origin.threadId);
       } else {
-        await finishReaction("😢");
+        await finishReaction(this.cfg.reactions.error);
         // Execution errors are private: send only to the owner's private chat, never to origin groups.
         const owner = this.ownerChat();
         if (owner) {
@@ -1951,7 +1951,8 @@ export class TgAgent {
     lines.push(`Медиа: ${fmtBytes(media.bytes)}, файлов ${media.files} — ${this.cfg.mediaDir}`);
     lines.push(
       `Опции: agent=${this.cfg.agent ?? "—"}, pollTimeoutSec=${this.cfg.pollTimeoutSec}, groupPolicy=${this.cfg.groupPolicy}, ` +
-        `namespace=${this.cfg.namespace || "—"}, passReaction=${this.cfg.passReactionEmoji} (${this.cfg.passReactionTtlMs}ms), ` +
+        `namespace=${this.cfg.namespace || "—"}, reactions=${this.cfg.reactions.working}/${this.cfg.reactions.queued}/${this.cfg.reactions.error}, ` +
+        `passReaction=${this.cfg.passReactionEmoji} (${this.cfg.passReactionTtlMs}ms), ` +
         `keepAlive=${Math.round(this.cfg.keepAliveMs / 60_000)}мин, archiveMax=${this.cfg.archiveMaxBytes || "off"}, ` +
         `retentionDays=${this.cfg.archiveRetentionDays || "off"}, typing=${this.cfg.typingIntervalMs}ms, ` +
         `ownerChatId=${this.cfg.ownerChatId ?? "—"}, sessionTitle=${JSON.stringify(this.cfg.sessionTitle)}`,

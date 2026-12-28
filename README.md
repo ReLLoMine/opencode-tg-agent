@@ -37,7 +37,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     числовой chat_id или `*`;
   - `telegram_send_file({to, path, caption?})` — фото (png/jpg/webp ≤10 МБ) или документ
     (≤50 МБ) из локального файла;
-  - `telegram_pass()` — осознанно промолчать (`✍` по умолчанию, опция `passReactionEmoji`, с автоснятием по `passReactionTtlMs`);
+  - `telegram_pass()` — осознанно промолчать (`✍` по умолчанию: `passReactionEmoji` или
+    `reactions.pass`, с автоснятием по `passReactionTtlMs`);
   - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
     `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
     `<project>/.tg-agent/archive.jsonl`);
@@ -53,11 +54,15 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     `getMyCommands`, `getStickerSet`, `getFile`; write-методы и неизвестные методы —
     ошибка; возвращает JSON-результат (обрезка ~4000 символов с пометкой);
   - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
-    `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
-    (✍ при `pass`, 😢 при ошибке).
-- **Занятость**: сообщение из того же чата — `steer` (👀 на сообщении), из другого — в
-  очередь: вместо текстового уведомления на сообщении ставится ⏳, когда очередь доходит —
-  ⏳ меняется на 👀 и дальше как обычно (снятие / ✍ / 😢).
+    `session.prompt` как `files`; статус-реакции (настраиваются через `reactions`, по
+    умолчанию: `🤔` в работе, `🥱` в очереди, `🤡` ошибка; `pass` — `✍` через
+    `passReactionEmoji`/`reactions.pass`): при взятии в работу ставится `working`,
+    снимается по завершении; `pass` ставит `passReactionEmoji`, ошибка — `error`.
+- **Занятость**: сообщение из того же чата — `steer` (`working` на сообщении), из другого —
+  в очередь: вместо текстового уведомления на сообщении ставится `queued`, когда очередь
+  доходит — `queued` меняется на `working` и дальше как обычно (снятие / `pass` / `error`).
+  Дефолты: `working 🤔`, `queued 🥱`, `error 🤡`; `pass ✍`. Все эмодзи валидируются по
+  allowlist Bot API реакций при загрузке конфига (опции `reactions` и `passReactionEmoji`).
 - **Системные события** (не через модель): `permission.asked` → компактные карточки с
   кнопками **только в приватные одобренные чаты** (действие + первые ~3 строки/≤300
   символов сути; только владельцу в приват, первый ответ побеждает; после
@@ -114,10 +119,11 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   права; архив остаётся как есть, при успехе добавляется событие `delete`),
   `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
   сообщение; можно молча поставить 🤣/🎉/👍 и вызвать `telegram_pass()`; допускаются
-  только эмодзи из списка Bot API: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 🤣 ⚡,
-  иначе — понятная ошибка до вызова API; реакция агента защищена от автоочистки статусов
-  `finishTurn`/`stop` только если Telegram её принял, при отказе `setMessageReaction`
-  ошибка логируется, ключ не добавляется и 👀 снимаются как обычно; пишется в архив как
+  только эмодзи из официального Bot API allowlist реакций (🤔 🥱 🤡 ✍ 👀 и ещё 68 — полный
+  список в `ALLOWED_REACTION_EMOJIS`), иначе — понятная ошибка до вызова API; реакция агента
+  защищена от автоочистки статусов `finishTurn`/`stop` только если Telegram её принял, при
+  отказе `setMessageReaction` ошибка логируется, ключ не добавляется и статус-реакции
+  (`🤔` и т.п.) снимаются как обычно; пишется в архив как
   `reaction` с `userName: "agent"` только при успехе), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
   `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
   (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
@@ -136,7 +142,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 - **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
   409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
   idle-эвикшена location). При `stop()`/горячей перезагрузке (watcher) best-effort (таймаут
-  2 с) снимаются статус-реакции (`👀`/`⏳`/`✍`/`😢`) с активных и поставленных в очередь
+  2 с) снимаются статус-реакции (`🤔`/`🥱`/`✍`/`🤡` по умолчанию, или заданные в
+  `reactions`/`passReactionEmoji`) с активных и поставленных в очередь
   сообщений и удаляются неподтверждённые permission/form-карточки (их привязки живут в
   памяти и после reload теряются); активный ход и очередь при этом не восстанавливаются
   (запрос уже в OpenCode-сессии, ответ можно увидеть в TUI), pending-permission остаётся
@@ -168,7 +175,9 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
       "options": {
         "tokenFile": "~/.config/opencode/tg-agent-token",
         "agent": "copilot",
-        "sessionTitle": "Telegram Agent"
+        "sessionTitle": "Telegram Agent",
+        "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
+        "passReactionEmoji": "✍"
       }
     }
   ]
@@ -219,7 +228,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `pollTimeoutSec` | 50 | long-poll timeout |
 | `groupPolicy` | `all` | `all` — любое сообщение в группе будит агента (он сам решает по `addressed`); `addressed` — только mention/reply/команда |
 | `mediaGroupDelayMs` | 1200 | окно склейки альбома (media group) в один триггер |
-| `passReactionEmoji` | `✍` | реакция на `telegram_pass` (должна быть допустимым reaction-эмодзи Telegram) |
+| `reactions` | `{ working: "🤔", queued: "🥱", error: "🤡" }` | статус-реакции: `working` (в работе), `queued` (в очереди), `error` (ошибка); можно также `pass` (перекрывает `passReactionEmoji`). Все значения — из Bot API allowlist реакций, при невалидном эмодзи плагин не стартует с понятной ошибкой |
+| `passReactionEmoji` | `✍` | реакция на `telegram_pass` (допустимый reaction-эмодзи Bot API; альтернатива — `reactions.pass`) |
 | `passReactionTtlMs` | 5000 | через сколько мс снимать `passReactionEmoji` после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
 | `permissionCardTtlMs` | 600000 | через сколько мс удалять неотвеченную permission-карточку (0 — не удалять) |
 | `ownerChatId` | авто | chat_id приватного чата владельца для всех системных карточек (иначе определяется автоматически: чат, где нажали одобрение → единственный приватный → самый свежий) |

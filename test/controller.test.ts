@@ -26,6 +26,7 @@ function makeHarness() {
     mediaGroupDelayMs: 5,
     passReactionTtlMs: 60_000,
     passReactionEmoji: "✍",
+    reactions: { working: "🤔", queued: "🥱", error: "🤡" },
     permissionCardTtlMs: 600_000,
     namespace: "",
     archiveMaxBytes: 0,
@@ -267,9 +268,9 @@ test("pass reaction ✍ is removed automatically after passReactionTtlMs", async
     h.agent.toolPass();
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 61).map((r) => r.emoji);
-    assert.deepEqual(forMsg(), ["👀", "✍"]);
+    assert.deepEqual(forMsg(), ["🤔", "✍"]);
     await new Promise((r) => setTimeout(r, 70));
-    assert.deepEqual(forMsg(), ["👀", "✍", ""]);
+    assert.deepEqual(forMsg(), ["🤔", "✍", ""]);
     assert.equal(h.agent.reactionTimers.size, 0);
   } finally {
     h.cleanup();
@@ -284,10 +285,10 @@ test("a newer reaction on the message is not removed by the pass-reaction auto-c
     h.agent.toolPass();
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     // some newer reaction lands on the same message before the timer fires
-    await h.agent.applyReaction(-100, 62, "😢");
+    await h.agent.applyReaction(-100, 62, "🤡");
     await new Promise((r) => setTimeout(r, 80));
     const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 62).map((r) => r.emoji);
-    assert.deepEqual(forMsg(), ["👀", "✍", "😢"]); // no trailing "" clearing the newer reaction
+    assert.deepEqual(forMsg(), ["🤔", "✍", "🤡"]); // no trailing "" clearing the newer reaction
     assert.equal(h.agent.reactionTimers.size, 0);
   } finally {
     h.cleanup();
@@ -307,7 +308,7 @@ test("stop() cancels pending reaction timers", async () => {
     await new Promise((r) => setTimeout(r, 60));
     const forMsg = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 63).map((r) => r.emoji);
     // stop() clears the still-visible ✍ immediately and cancels the timer (no repeat after wait)
-    assert.deepEqual(forMsg, ["👀", "✍", ""]);
+    assert.deepEqual(forMsg, ["🤔", "✍", ""]);
   } finally {
     h.cleanup();
   }
@@ -317,7 +318,7 @@ test("stop() clears active/queued status reactions and removes permission/form c
   const h = makeHarness();
   try {
     await h.agent.handleMessage(h.msg(-100, 201, "активная задача"));
-    await h.agent.handleMessage(h.msg(200, 202, "в очереди")); // other chat -> queued with ⏳
+    await h.agent.handleMessage(h.msg(200, 202, "в очереди")); // other chat -> queued with 🥱
     await h.agent.handleEvent({
       type: "permission.asked",
       data: { id: "req-stop", sessionID: "s1", action: "shell", resources: ["ls"] },
@@ -335,8 +336,8 @@ test("stop() clears active/queued status reactions and removes permission/form c
 
     const react = (chatId: number, messageId: number) =>
       h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
-    assert.deepEqual(react(-100, 201), ["👀", ""]); // active turn reaction cleared
-    assert.deepEqual(react(200, 202), ["⏳", ""]); // queued hourglass cleared
+    assert.deepEqual(react(-100, 201), ["🤔", ""]); // active turn reaction cleared
+    assert.deepEqual(react(200, 202), ["🥱", ""]); // queued hourglass cleared
     // permission + form cards deleted from owner chat
     assert.ok(h.deleted.filter((d) => d.chatId === 200).length >= 2, "both cards should be deleted on stop");
     assert.equal(h.agent.turns.size, 0);
@@ -593,17 +594,17 @@ test("messages from another chat while busy are queued and started after finish"
     await h.agent.handleMessage(h.msg(-100, 1, "first"));
     await h.agent.handleMessage(h.msg(200, 2, "second"));
     assert.equal(h.prompts.length, 1);
-    // queued: no text notice, only ⏳ on the queued message
+    // queued: no text notice, only 🥱 on the queued message
     assert.equal(h.sent.filter((s) => s.chatId === 200).length, 0);
     const reactionsFor = (chatId: number, messageId: number) =>
       h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
-    assert.deepEqual(reactionsFor(200, 2), ["⏳"]);
+    assert.deepEqual(reactionsFor(200, 2), ["🥱"]);
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     assert.equal(h.prompts.length, 2);
     assert.match(h.prompts[1].text, /chat="me"/);
-    assert.deepEqual(reactionsFor(200, 2), ["⏳", "👀"]); // picked up from queue
+    assert.deepEqual(reactionsFor(200, 2), ["🥱", "🤔"]); // picked up from queue
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
-    assert.deepEqual(reactionsFor(200, 2), ["⏳", "👀", ""]);
+    assert.deepEqual(reactionsFor(200, 2), ["🥱", "🤔", ""]);
   } finally {
     h.cleanup();
   }
@@ -1256,9 +1257,9 @@ test("passReactionEmoji option is configurable (and timer checks the configured 
     h.agent.toolPass();
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 66).map((r) => r.emoji);
-    assert.deepEqual(forMsg(), ["👀", "🔥"]);
+    assert.deepEqual(forMsg(), ["🤔", "🔥"]);
     await new Promise((r) => setTimeout(r, 60));
-    assert.deepEqual(forMsg(), ["👀", "🔥", ""]); // only the configured reaction is auto-cleared
+    assert.deepEqual(forMsg(), ["🤔", "🔥", ""]); // only the configured reaction is auto-cleared
   } finally {
     h.cleanup();
   }
@@ -1275,11 +1276,11 @@ test("telegram_reaction sets reaction, survives finish/pass/stop, logged as agen
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const forMsg = (chatId: number, messageId: number) =>
       h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
-    assert.deepEqual(forMsg(-100, 300), ["👀", "🤣"]); // no auto ✍ / "" after
+    assert.deepEqual(forMsg(-100, 300), ["🤔", "🤣"]); // no auto ✍ / "" after
     const hist = h.archive.read({ chatId: -100 });
     const ev = hist.find((m) => m.direction === "reaction" && m.messageId === 300 && m.userName === "agent");
     assert.ok(ev, "agent reaction event archived");
-    assert.deepEqual(ev!.reaction, { added: ["🤣"], removed: ["👀"] });
+    assert.deepEqual(ev!.reaction, { added: ["🤣"], removed: ["🤔"] });
     const lines = await h.agent.toolHistory({ chat: "work" });
     assert.match(lines, /#300 agent reaction: \+🤣/);
     const found = await h.agent.toolSearch({ query: "agent reaction" });
@@ -1302,12 +1303,12 @@ test("telegram_reaction with empty emoji removes reaction; validates single emoj
     const res = await h.agent.toolReaction({ emoji: "", messageId: 301 });
     assert.match(res, /снята/);
     const react = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 301).map((r) => r.emoji);
-    assert.deepEqual(react.slice(0, 3), ["👀", "🎉", ""]);
+    assert.deepEqual(react.slice(0, 3), ["🤔", "🎉", ""]);
     const evs = h.archive
       .read({ chatId: -100, limit: 100 })
       .filter((m) => m.direction === "reaction" && m.messageId === 301 && m.userName === "agent");
     assert.equal(evs.length, 2);
-    assert.deepEqual(evs[0].reaction, { added: ["🎉"], removed: ["👀"] });
+    assert.deepEqual(evs[0].reaction, { added: ["🎉"], removed: ["🤔"] });
     assert.deepEqual(evs[1].reaction, { added: [], removed: ["🎉"] });
     await assert.rejects(() => h.agent.toolReaction({ emoji: "a b", messageId: 301 }), /single emoji/);
     await assert.rejects(() => h.agent.toolReaction({ emoji: "🤣" } as any), /messageId is required/);
@@ -1974,19 +1975,19 @@ test("telegram_reaction rejects unsupported emojis before calling API; accepts a
     assert.ok(h.reactions.some((r) => r.messageId === 313 && r.emoji === "❤‍🔥"));
     assert.equal(h.agent.agentReactionKeys.size, 3);
 
-    // regression: invalid emoji during an active turn must not leave 👀 stuck
+    // regression: invalid emoji during an active turn must not leave 🤔 stuck
     await h.agent.handleMessage(h.msg(-100, 314, "стикер с реакцией"));
     await assert.rejects(() => h.agent.toolReaction({ emoji: "😝", messageId: 314 }), /не поддерживается Telegram/);
     assert.equal(h.agent.agentReactionKeys.has("-100:314"), false);
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const seq = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 314).map((r) => r.emoji);
-    assert.deepEqual(seq, ["👀", ""]); // status eyes cleared normally
+    assert.deepEqual(seq, ["🤔", ""]); // status eyes cleared normally
   } finally {
     h.cleanup();
   }
 });
 
-test("failed reaction does not take ownership: logs, errors, clears 👀 as usual on finish", async () => {
+test("failed reaction does not take ownership: logs, errors, clears 🤔 as usual on finish", async () => {
   const h = makeHarness();
   try {
     const warns: string[] = [];
@@ -1994,7 +1995,7 @@ test("failed reaction does not take ownership: logs, errors, clears 👀 as usua
     console.warn = (...args: any[]) => warns.push(args.join(" "));
     try {
       await h.agent.handleMessage(h.msg(-100, 320, "мем с реакцией"));
-      // status 👀 succeeded; agent reaction is rejected by Telegram (false)
+      // status 🤔 succeeded; agent reaction is rejected by Telegram (false)
       h.api.setReaction = async (chatId: number, messageId: number, emoji: string) => {
         h.reactions.push({ chatId, messageId, emoji });
         return emoji !== "🔥";
@@ -2004,15 +2005,15 @@ test("failed reaction does not take ownership: logs, errors, clears 👀 as usua
         /Не удалось поставить реакцию 🔥 на сообщении 320 в work \(chat_id -100\).*setMessageReaction/,
       );
       assert.equal(h.agent.agentReactionKeys.has("-100:320"), false);
-      assert.equal(h.agent.currentReaction.get("-100:320"), "👀");
+      assert.equal(h.agent.currentReaction.get("-100:320"), "🤔");
       assert.equal(
         h.archive.read({ chatId: -100, limit: 100 }).some((m) => m.direction === "reaction" && m.userName === "agent"),
         false,
       );
-      // finishTurn still clears the status reaction normally (not stuck on 👀)
+      // finishTurn still clears the status reaction normally (not stuck on 🤔)
       await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
       const seq = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 320).map((r) => r.emoji);
-      assert.deepEqual(seq, ["👀", "🔥", ""]);
+      assert.deepEqual(seq, ["🤔", "🔥", ""]);
       assert.ok(warns.some((w) => /reaction "🔥" was not applied on -100:320/.test(w)));
     } finally {
       console.warn = origWarn;
@@ -2216,6 +2217,52 @@ test("send errors 'upgraded to a supergroup' migrate access and retry sendSticke
     assert.equal(h.agent.access[String(newB)]?.alias, "legacy_text");
     assert.equal(h.agent.access[String(newB)]?.kind, "supergroup");
     assert.ok(h.archive.read({ chatId: newB, limit: 100 }).some((m) => m.direction === "out" && m.text === "**привет**"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("status reactions are configurable (working/queued/error/pass) across turn, error, queue, pass and cleanup", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.reactions = { working: "😍", queued: "🥴", error: "💩" };
+    h.agent.cfg.passReactionEmoji = "🔥";
+    h.agent.cfg.passReactionTtlMs = 30;
+    const forMsg = (chatId: number, messageId: number) =>
+      h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
+
+    await h.agent.handleMessage(h.msg(-100, 710, "active"));
+    await h.agent.handleMessage(h.msg(200, 711, "queued")); // different chat while turn is active
+    assert.deepEqual(forMsg(-100, 710), ["😍"]);
+    assert.deepEqual(forMsg(200, 711), ["🥴"]);
+
+    // error finish uses configured error reaction; queued message then starts with working reaction
+    await h.agent.handleEvent({ type: "session.execution.failed", data: { sessionID: "s1", error: "boom" } });
+    assert.deepEqual(forMsg(-100, 710), ["😍", "💩"]);
+    assert.deepEqual(forMsg(200, 711), ["🥴", "😍"]);
+
+    // pass uses passReactionEmoji and auto-clears after passReactionTtlMs
+    h.agent.toolPass();
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    assert.deepEqual(forMsg(200, 711), ["🥴", "😍", "🔥"]);
+    await new Promise((r) => setTimeout(r, 65));
+    assert.deepEqual(forMsg(200, 711), ["🥴", "😍", "🔥", ""]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("stop cleanup clears configured working/queued status reactions", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.reactions = { working: "😍", queued: "🥴", error: "💩" };
+    await h.agent.handleMessage(h.msg(-100, 721, "active"));
+    await h.agent.handleMessage(h.msg(200, 722, "queued"));
+    await h.agent.stop();
+    const forMsg = (chatId: number, messageId: number) =>
+      h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
+    assert.deepEqual(forMsg(-100, 721), ["😍", ""]);
+    assert.deepEqual(forMsg(200, 722), ["🥴", ""]);
   } finally {
     h.cleanup();
   }

@@ -283,7 +283,7 @@ export default Plugin.define({
         name: "pass",
         description:
           "Explicitly choose not to answer in this turn (stay silent). Use when the message is not addressed to " +
-          "you or does not need a reply. The incoming message gets a thumbs-up reaction.",
+          "you or does not need a reply. The incoming message gets the configured pass reaction (✍ by default).",
         input: { type: "object", properties: {}, additionalProperties: false },
         options: { namespace: "telegram", codemode: true },
         execute: async () => ({ content: agent.toolPass() }),

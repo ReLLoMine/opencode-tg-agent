@@ -10,6 +10,7 @@
         "sessionTitle": "Telegram Agent",
         "mediaDir": ".media/telegram",
         "archiveFile": ".tg-agent/archive.jsonl",
+        "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
         "passReactionEmoji": "✍",
         "passReactionTtlMs": 5000
       }

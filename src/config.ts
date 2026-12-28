@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { ALLOWED_REACTION_EMOJIS, canonicalAllowedReaction } from "./pure.ts";
 
 export interface AgentConfig {
   token: string;
@@ -20,12 +21,40 @@ export interface AgentConfig {
   mediaGroupDelayMs: number;
   passReactionTtlMs: number;
   passReactionEmoji: string;
+  reactions: {
+    working: string;
+    queued: string;
+    error: string;
+  };
   permissionCardTtlMs: number;
   ownerChatId?: number;
   namespace: string;
   archiveMaxBytes: number;
   archiveRetentionDays: number;
   typingIntervalMs: number;
+}
+
+export const DEFAULT_STATUS_REACTIONS = {
+  working: "🤔",
+  queued: "🥱",
+  error: "🤡",
+} as const;
+
+export const DEFAULT_PASS_REACTION = "✍";
+
+function resolveReactionEmoji(optionPath: string, value: unknown, fallback: string): string {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`tg-agent: ${optionPath} must be a non-empty Telegram reaction emoji`);
+  }
+  const canonical = canonicalAllowedReaction(value);
+  if (!canonical) {
+    throw new Error(
+      `tg-agent: ${optionPath} "${value.trim()}" is not an allowed Telegram Bot API reaction emoji. ` +
+        `Allowed: ${ALLOWED_REACTION_EMOJIS.join(" ")}`,
+    );
+  }
+  return canonical;
 }
 
 export function expandHome(p: string): string {
@@ -71,6 +100,25 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
       ? opts.chatIDs.split(/[,\s]+/).map((v) => Number(v)).filter((v) => Number.isFinite(v))
       : [];
 
+  const rawReactions = opts.reactions;
+  if (
+    rawReactions !== undefined &&
+    (typeof rawReactions !== "object" || rawReactions === null || Array.isArray(rawReactions))
+  ) {
+    throw new Error("tg-agent: options.reactions must be an object { working?, queued?, error?, pass? }");
+  }
+  const reactOpts = (rawReactions ?? {}) as Record<string, unknown>;
+  const passReactionEmoji = resolveReactionEmoji(
+    reactOpts.pass !== undefined ? "reactions.pass" : "passReactionEmoji",
+    reactOpts.pass !== undefined ? reactOpts.pass : opts.passReactionEmoji,
+    DEFAULT_PASS_REACTION,
+  );
+  const reactions = {
+    working: resolveReactionEmoji("reactions.working", reactOpts.working, DEFAULT_STATUS_REACTIONS.working),
+    queued: resolveReactionEmoji("reactions.queued", reactOpts.queued, DEFAULT_STATUS_REACTIONS.queued),
+    error: resolveReactionEmoji("reactions.error", reactOpts.error, DEFAULT_STATUS_REACTIONS.error),
+  };
+
   return {
     token,
     tokenFile,
@@ -94,10 +142,8 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     groupPolicy: opts.groupPolicy === "addressed" ? "addressed" : "all",
     mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
     passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
-    passReactionEmoji:
-      typeof opts.passReactionEmoji === "string" && opts.passReactionEmoji.trim()
-        ? opts.passReactionEmoji.trim()
-        : "✍",
+    passReactionEmoji,
+    reactions,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     ownerChatId:
       opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,

@@ -390,6 +390,32 @@ test("loadConfig reads token file and env overrides", () => {
     assert.equal(cfgEmoji.passReactionEmoji, "🔥");
     const cfgMedia = loadConfig({ tokenFile, mediaDir: ".media/custom" }, dir);
     assert.equal(cfgMedia.mediaDir, join(dir, ".media", "custom"));
+    assert.deepEqual(cfg.reactions, { working: "🤔", queued: "🥱", error: "🤡" });
+    const cfgStatus = loadConfig(
+      {
+        tokenFile,
+        reactions: { working: "❤️", queued: "🥴", error: "😱", pass: "🎉" },
+      },
+      dir,
+    );
+    assert.deepEqual(cfgStatus.reactions, { working: "❤", queued: "🥴", error: "😱" });
+    assert.equal(cfgStatus.passReactionEmoji, "🎉");
+    assert.throws(
+      () => loadConfig({ tokenFile, reactions: { working: "😝" } }, dir),
+      /not an allowed Telegram Bot API reaction emoji/,
+    );
+    assert.throws(
+      () => loadConfig({ tokenFile, reactions: { queued: "😆" } }, dir),
+      /reactions\.queued/,
+    );
+    assert.throws(
+      () => loadConfig({ tokenFile, passReactionEmoji: "😂" }, dir),
+      /passReactionEmoji/,
+    );
+    assert.throws(
+      () => loadConfig({ tokenFile, reactions: "nope" }, dir),
+      /options\.reactions must be an object/,
+    );
     const cfg2 = loadConfig({ env: { TG_AGENT_BOT_TOKEN: "999:zzz" } }, dir);
     assert.equal(cfg2.token, "999:zzz");
     assert.throws(() => loadConfig({ env: {} }, dir));
@@ -587,7 +613,10 @@ test("pretty bot command formatting helpers (mdSafeText, chats, pending, help)",
 });
 
 test("allowed reaction emoji helper: canonical list and variation-selector normalization", () => {
-  assert.equal(ALLOWED_REACTION_EMOJIS.length, 30);
+  assert.equal(ALLOWED_REACTION_EMOJIS.length, 73);
+  assert.ok((ALLOWED_REACTION_EMOJIS as readonly string[]).includes("✍"));
+  assert.ok((ALLOWED_REACTION_EMOJIS as readonly string[]).includes("👀"));
+  assert.equal(canonicalAllowedReaction("✍️"), "✍");
   assert.equal(canonicalAllowedReaction("🤣"), "🤣");
   assert.equal(canonicalAllowedReaction("❤️"), "❤");
   assert.equal(canonicalAllowedReaction("🕊️"), "🕊");
