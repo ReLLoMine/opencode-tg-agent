@@ -48,36 +48,266 @@ export interface TgMessage {
   message_id: number;
 }
 
+export interface RateLimitOptions {
+  enabled?: boolean;
+  /** Global paced requests per second (default 30). */
+  globalPerSec?: number;
+  /** Messages per second to one chat/private dialog (default 1). */
+  chatPerSec?: number;
+  /** Messages per minute to one group/supergroup/channel (default 20). */
+  groupPerMin?: number;
+}
+
+export interface TelegramApiOptions {
+  /** Total attempts including the first one (default 4). */
+  maxAttempts?: number;
+  /** Upper bound for any single retry wait (default 30000 ms). */
+  maxRetryWaitMs?: number;
+  /** Base backoff for 5xx/network errors (default 500 ms), doubled per attempt. */
+  retryBackoffMs?: number;
+  rateLimit?: RateLimitOptions | false;
+  /** Injectable clock/sleep for tests. */
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      return reject(err);
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+interface Bucket {
+  tokens: number;
+  last: number;
+  ratePerMs: number;
+}
+
+/** Simple token-bucket pacer (capacity 1 per bucket: strict spacing, no bursts). */
+export class TelegramPacer {
+  private readonly buckets = new Map<string, Bucket>();
+  private queue: Promise<void> = Promise.resolve();
+  private readonly enabled: boolean;
+  private readonly globalRate: number;
+  private readonly chatRate: number;
+  private readonly groupRate: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+
+  constructor(opts: RateLimitOptions | false = {}, now: () => number = Date.now, sleep = defaultSleep) {
+    this.now = now;
+    this.sleep = sleep;
+    if (opts === false || opts.enabled === false) {
+      this.enabled = false;
+      this.globalRate = this.chatRate = this.groupRate = 1;
+      return;
+    }
+    this.enabled = true;
+    const globalPerSec = Number(opts.globalPerSec) > 0 ? Number(opts.globalPerSec) : 30;
+    const chatPerSec = Number(opts.chatPerSec) > 0 ? Number(opts.chatPerSec) : 1;
+    const groupPerMin = Number(opts.groupPerMin) > 0 ? Number(opts.groupPerMin) : 20;
+    this.globalRate = globalPerSec / 1000;
+    this.chatRate = chatPerSec / 1000;
+    this.groupRate = groupPerMin / 60_000;
+  }
+
+  private bucket(key: string, ratePerMs: number, now: number): Bucket {
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = { tokens: 1, last: now, ratePerMs };
+      this.buckets.set(key, b);
+    }
+    const dt = Math.max(0, now - b.last);
+    if (dt > 0) {
+      b.tokens = Math.min(1, b.tokens + dt * b.ratePerMs);
+      b.last = now;
+    }
+    return b;
+  }
+
+  /** Wait until global + per-chat (+ per-group for negative chat ids) buckets have a token, then consume. */
+  acquire(chatId: number | undefined, signal?: AbortSignal): Promise<void> {
+    if (!this.enabled) return Promise.resolve();
+    const task = this.queue.then(async () => {
+      const targets: Array<[string, number]> = [["global", this.globalRate]];
+      if (chatId !== undefined) {
+        targets.push([`chat:${chatId}`, this.chatRate]);
+        if (chatId < 0) targets.push([`group:${chatId}`, this.groupRate]);
+      }
+      while (true) {
+        const now = this.now();
+        let waitMs = 0;
+        for (const [key, rate] of targets) {
+          const b = this.bucket(key, rate, now);
+          if (b.tokens < 1) waitMs = Math.max(waitMs, (1 - b.tokens) / b.ratePerMs);
+        }
+        if (waitMs <= 0.5) {
+          const t = this.now();
+          for (const [key, rate] of targets) {
+            const b = this.bucket(key, rate, t);
+            b.tokens = Math.max(0, b.tokens - 1);
+          }
+          return;
+        }
+        await this.sleep(Math.ceil(waitMs), signal);
+      }
+    });
+    this.queue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+}
+
+function outboundPacingChatId(method: string, params: Record<string, unknown>): number | undefined {
+  if (!/^send[A-Z]/.test(method) || method === "sendChatAction") return undefined;
+  const raw = params.chat_id;
+  if (raw === undefined || raw === null) return undefined;
+  const chatId = Number(raw);
+  return Number.isFinite(chatId) ? chatId : undefined;
+}
+
+/** Write = anything except get* Bot API methods (timeouts on writes must not be retried). */
+export function isWriteApiMethod(method: string): boolean {
+  return !/^get[A-Z]/.test(method);
+}
+
+function isTimeoutError(e: any): boolean {
+  const name = String(e?.name ?? "");
+  const code = String(e?.code ?? e?.cause?.code ?? "");
+  const msg = String(e?.message ?? "");
+  return (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    code === "ETIMEDOUT" ||
+    code === "ESOCKETTIMEDOUT" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    /timed?\s*out|timeout/i.test(msg)
+  );
+}
+
+function parseRetryAfter(value: unknown): number | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const num = Number(value.trim());
+  if (Number.isFinite(num)) return Math.max(0, num);
+  const date = Date.parse(value);
+  if (!Number.isNaN(date)) return Math.max(0, (date - Date.now()) / 1000);
+  return undefined;
+}
+
+function responseRetryAfter(res: any, body: TgResponse | undefined): number | undefined {
+  const fromBody = body?.parameters?.retry_after;
+  if (typeof fromBody === "number" && Number.isFinite(fromBody)) return Math.max(0, fromBody);
+  const header = typeof res?.headers?.get === "function" ? res.headers.get("retry-after") : undefined;
+  const parsed = parseRetryAfter(header);
+  if (parsed !== undefined) return parsed;
+  const desc = String(body?.description ?? "");
+  const m = desc.match(/retry after\s+(\d+(?:\.\d+)?)/i);
+  return m ? Number(m[1]) : undefined;
+}
+
 /** Minimal Telegram Bot API client over fetch (no dependencies). */
 export class TelegramApi {
   private readonly base: string;
+  private readonly pacer: TelegramPacer;
+  private readonly maxAttempts: number;
+  private readonly maxRetryWaitMs: number;
+  private readonly retryBackoffMs: number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+
   constructor(
     apiBase: string,
     private readonly token: string,
     private readonly fetchImpl: typeof fetch = fetch,
+    options: TelegramApiOptions = {},
   ) {
     this.base = apiBase.replace(/\/+$/, "");
+    this.maxAttempts = Math.max(1, Math.floor(Number(options.maxAttempts) || 4));
+    this.maxRetryWaitMs = Math.max(0, Number(options.maxRetryWaitMs ?? 30_000));
+    this.retryBackoffMs = Math.max(0, Number(options.retryBackoffMs ?? 500));
+    this.sleep = options.sleep ?? defaultSleep;
+    this.pacer = new TelegramPacer(options.rateLimit ?? {}, options.now ?? Date.now, this.sleep);
   }
 
   private url(method: string): string {
     return `${this.base}/bot${this.token}/${method}`;
   }
 
+  private backoffMs(attempt: number): number {
+    return Math.min(this.maxRetryWaitMs, this.retryBackoffMs * 2 ** (attempt - 1));
+  }
+
   async call<T = any>(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
-    const res = await this.fetchImpl(this.url(method), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(params),
-      signal,
-    });
-    let body: TgResponse<T>;
-    try {
-      body = (await res.json()) as TgResponse<T>;
-    } catch {
-      throw new TelegramError(method, { ok: false, error_code: res.status, description: "non-JSON response" });
+    const paceChatId = outboundPacingChatId(method, params);
+    const write = isWriteApiMethod(method);
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      if (paceChatId !== undefined) await this.pacer.acquire(paceChatId, signal);
+      let res: Response;
+      try {
+        res = await this.fetchImpl(this.url(method), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(params),
+          signal,
+        });
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        const timeout = isTimeoutError(e);
+        const retry = attempt < this.maxAttempts && !(timeout && write);
+        if (!retry) throw e;
+        await this.sleep(this.backoffMs(attempt), signal);
+        continue;
+      }
+      let body: TgResponse<T> | undefined;
+      try {
+        body = (await res.json()) as TgResponse<T>;
+      } catch {
+        body = undefined;
+      }
+      if (body?.ok) return body.result as T;
+      const status = typeof body?.error_code === "number" ? body.error_code : res.status;
+      const retryableStatus = status === 429 || (status >= 500 && status <= 599);
+      if (retryableStatus && attempt < this.maxAttempts) {
+        if (status === 429) {
+          const retryAfter = responseRetryAfter(res, body);
+          const waitMs =
+            retryAfter !== undefined
+              ? Math.min(this.maxRetryWaitMs, Math.max(0, Math.ceil(retryAfter * 1000)))
+              : this.backoffMs(attempt);
+          if (waitMs > 0) await this.sleep(waitMs, signal);
+        } else {
+          await this.sleep(this.backoffMs(attempt), signal);
+        }
+        continue;
+      }
+      const finalBody: TgResponse<T> =
+        body ?? {
+          ok: false,
+          error_code: res.status,
+          description: (res as any).statusText ? `${(res as any).statusText} (non-JSON response)` : "non-JSON response",
+        };
+      throw new TelegramError(method, finalBody);
     }
-    if (!body.ok) throw new TelegramError(method, body);
-    return body.result as T;
+    // Unreachable: loop either returns or throws.
+    throw new TelegramError(method, { ok: false, description: "retry loop exhausted" });
   }
 
   getMe(signal?: AbortSignal) {
@@ -147,6 +377,8 @@ export class TelegramApi {
     if (params.reply_to_message_id) form.set("reply_to_message_id", params.reply_to_message_id);
     if (params.allow_sending_without_reply) form.set("allow_sending_without_reply", params.allow_sending_without_reply);
     form.set(field, new Blob([bytes as any]), filename);
+    const paceChatId = Number(params.chat_id);
+    await this.pacer.acquire(Number.isFinite(paceChatId) ? paceChatId : undefined);
     const res = await this.fetchImpl(this.url(method), { method: "POST", body: form });
     const body = (await res.json()) as TgResponse<T>;
     if (!body.ok) throw new TelegramError(method, body);
@@ -223,6 +455,8 @@ export class TelegramApi {
       };
     });
     form.set("media", JSON.stringify(media));
+    const paceChatId = Number(chatId);
+    await this.pacer.acquire(Number.isFinite(paceChatId) ? paceChatId : undefined);
     const res = await this.fetchImpl(this.url("sendMediaGroup"), { method: "POST", body: form });
     const body = (await res.json()) as TgResponse<TgMessage[]>;
     if (!body.ok) throw new TelegramError("sendMediaGroup", body);

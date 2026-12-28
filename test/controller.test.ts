@@ -2267,3 +2267,200 @@ test("stop cleanup clears configured working/queued status reactions", async () 
     h.cleanup();
   }
 });
+
+function tgRes(status: number, body: any, headers: Record<string, string> = {}, statusText = "") {
+  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return {
+    status,
+    statusText,
+    ok: status >= 200 && status < 300,
+    headers: { get: (name: string) => map.get(name.toLowerCase()) ?? null },
+    json: async () => body,
+  } as any;
+}
+
+test("TelegramApi.call retries 429 (parameters.retry_after and Retry-After) for write methods", async () => {
+  let t = 0;
+  const sleeps: number[] = [];
+  const calls: Array<{ url: string; t: number }> = [];
+  const responses = [
+    tgRes(429, { ok: false, error_code: 429, description: "Too Many Requests: retry after 2", parameters: { retry_after: 2 } }),
+    tgRes(429, { ok: false, error_code: 429, description: "Too Many Requests" }, { "Retry-After": "3" }),
+    tgRes(200, { ok: true, result: { message_id: 55 } }),
+  ];
+  const api = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async (url: string) => {
+      calls.push({ url, t });
+      return responses.shift()!;
+    }) as any,
+    {
+      maxAttempts: 4,
+      maxRetryWaitMs: 10_000,
+      now: () => t,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      rateLimit: false,
+    },
+  );
+  const res = await api.sendMessage(-100, "hi");
+  assert.deepEqual(res, { message_id: 55 });
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((c) => /sendMessage$/.test(c.url)));
+  assert.deepEqual(sleeps, [2000, 3000]);
+
+  // retry_after is capped by maxRetryWaitMs and attempts are bounded
+  let t2 = 0;
+  const sleeps2: number[] = [];
+  let n2 = 0;
+  const api2 = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async () => {
+      n2++;
+      return tgRes(429, { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 10 } });
+    }) as any,
+    {
+      maxAttempts: 3,
+      maxRetryWaitMs: 1500,
+      now: () => t2,
+      sleep: async (ms: number) => {
+        sleeps2.push(ms);
+        t2 += ms;
+      },
+      rateLimit: false,
+    },
+  );
+  await assert.rejects(() => api2.sendMessage(1, "x"), /Too Many Requests/);
+  assert.equal(n2, 3);
+  assert.deepEqual(sleeps2, [1500, 1500]);
+});
+
+test("TelegramApi.call backs off on 5xx/network errors but does not retry timed-out write methods", async () => {
+  // 5xx: non-JSON + JSON 502 -> success, with exponential backoff (base 10ms)
+  let t = 0;
+  const sleeps: number[] = [];
+  const seq = [
+    tgRes(502, null, {}, "Bad Gateway"),
+    tgRes(503, { ok: false, error_code: 503, description: "Service Unavailable" }),
+    tgRes(200, { ok: true, result: true }),
+  ];
+  // res.json() for first response throws
+  (seq[0] as any).json = async () => {
+    throw new Error("not json");
+  };
+  const api = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async () => seq.shift()!) as any,
+    {
+      maxAttempts: 4,
+      retryBackoffMs: 10,
+      maxRetryWaitMs: 1000,
+      now: () => t,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      rateLimit: false,
+    },
+  );
+  assert.equal(await api.editMessageText(1, 2, "ok"), undefined);
+  assert.deepEqual(sleeps, [10, 20]);
+
+  // timeout on a write method: single attempt only
+  let writeCalls = 0;
+  const timeoutErr = Object.assign(new Error("The operation timed out"), { name: "TimeoutError" });
+  const apiWrite = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async () => {
+      writeCalls++;
+      throw timeoutErr;
+    }) as any,
+    { maxAttempts: 3, retryBackoffMs: 1, sleep: async () => {}, rateLimit: false },
+  );
+  await assert.rejects(() => apiWrite.sendMessage(1, "x"), /timed out/);
+  assert.equal(writeCalls, 1);
+
+  // timeout on a read method (getMe) is retried; plain network errors retry even for writes
+  let readCalls = 0;
+  const apiRead = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async () => {
+      readCalls++;
+      throw timeoutErr;
+    }) as any,
+    { maxAttempts: 3, retryBackoffMs: 1, sleep: async () => {}, rateLimit: false },
+  );
+  await assert.rejects(() => apiRead.getMe(), /timed out/);
+  assert.equal(readCalls, 3);
+
+  let netWriteCalls = 0;
+  const netErr = Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" });
+  const apiNet = new TelegramApi(
+    "https://api.telegram.org",
+    "123:abc",
+    (async () => {
+      netWriteCalls++;
+      throw netErr;
+    }) as any,
+    { maxAttempts: 2, retryBackoffMs: 1, sleep: async () => {}, rateLimit: false },
+  );
+  await assert.rejects(() => apiNet.sendMessage(1, "x"), /ECONNRESET/);
+  assert.equal(netWriteCalls, 2);
+});
+
+test("TelegramApi pacer enforces 1 msg/sec per chat, 20/min per group, 30/sec global", async () => {
+  let t = 0;
+  const sleeps: number[] = [];
+  const callTimes: number[] = [];
+  const makeApi = () =>
+    new TelegramApi(
+      "https://api.telegram.org",
+      "123:abc",
+      (async () => {
+        callTimes.push(t);
+        return tgRes(200, { ok: true, result: { message_id: 1 } });
+      }) as any,
+      {
+        now: () => t,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+          t += ms;
+        },
+        rateLimit: {},
+      },
+    );
+
+  // per-chat ~1/sec
+  let api = makeApi();
+  t = 0;
+  callTimes.length = 0;
+  sleeps.length = 0;
+  await Promise.all([api.sendMessage(200, "a"), api.sendMessage(200, "b"), api.sendMessage(200, "c")]);
+  assert.deepEqual(callTimes, [0, 1000, 2000]);
+
+  // per-group ~20/min (one every 3s)
+  api = makeApi();
+  t = 0;
+  callTimes.length = 0;
+  sleeps.length = 0;
+  await Promise.all([api.sendMessage(-100, "a"), api.sendMessage(-100, "b")]);
+  assert.deepEqual(callTimes, [0, 3000]);
+  assert.ok(sleeps.includes(3000));
+
+  // global ~30/sec across different chats
+  api = makeApi();
+  t = 0;
+  callTimes.length = 0;
+  sleeps.length = 0;
+  await Promise.all(Array.from({ length: 31 }, (_, i) => api.sendMessage(1000 + i, `m${i}`)));
+  assert.equal(callTimes.length, 31);
+  assert.ok(callTimes[30] >= 1000 && callTimes[30] < 1200, `31st call at ${callTimes[30]}ms`);
+  assert.ok(callTimes[29] < 1000, "30 calls fit into the first second");
+});
