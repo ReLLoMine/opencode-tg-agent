@@ -1075,7 +1075,7 @@ export class TgAgent {
         // Execution errors are private: send only to the owner's private chat, never to origin groups.
         const owner = this.ownerChat();
         if (owner) {
-          await this.sendText(owner.chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`);
+          await this.sendText(owner.chatId, error ?? "⚠️ Ошибка выполнения\nmessage: неизвестная ошибка");
         } else {
           this.warn("execution failed but no owner private chat is known:", error);
         }

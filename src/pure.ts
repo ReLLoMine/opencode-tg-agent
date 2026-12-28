@@ -78,28 +78,51 @@ function mediaKindOfMessage(msg: any): string | undefined {
   return undefined;
 }
 
-/** Human-readable execution error: "type — message" from provider/error structures; never raw JSON/response.body. */
+/** Human-readable execution error.
+ * Known schema (provider error with type/message or errors[]) -> structured envelope;
+ * unknown JSON/object -> fenced ```json code block (truncated). response.body is never dumped
+ * when a known schema is recognized. */
 export function formatExecutionError(input: unknown): string {
   const clean = (s: string, max = 300) => {
     const one = s.replace(/\s+/g, " ").trim();
     return one.length > max ? one.slice(0, max - 1).trimEnd() + "…" : one;
   };
+  const jsonBlock = (v: unknown): string => {
+    let raw: string;
+    try {
+      raw = typeof v === "string" ? v : JSON.stringify(v, null, 2);
+    } catch {
+      raw = String(v);
+    }
+    if (raw.length > 1500) raw = raw.slice(0, 1490) + "…";
+    return "⚠️ Ошибка выполнения\n\n```json\n" + raw + "\n```";
+  };
+  const envelope = (type?: string, message?: string): string => {
+    const lines = ["⚠️ Ошибка выполнения"];
+    if (type) lines.push(`type: ${clean(type, 120)}`);
+    if (message) lines.push(`message: ${clean(message)}`);
+    return lines.join("\n");
+  };
+
   let obj: any = input;
-  if (input instanceof Error) return clean(input.message || input.name || "неизвестная ошибка");
+  if (input instanceof Error) return envelope(undefined, input.message || input.name || "неизвестная ошибка");
   if (typeof input === "string") {
     const s = input.trim();
-    if (!s) return "неизвестная ошибка";
+    if (!s) return envelope(undefined, "неизвестная ошибка");
     if (s.startsWith("{") || s.startsWith("[")) {
       try {
         obj = JSON.parse(s);
       } catch {
-        return clean(s);
+        return jsonBlock(s);
       }
     } else {
-      return clean(s);
+      return envelope(undefined, s);
     }
   }
-  if (!obj || typeof obj !== "object") return "неизвестная ошибка";
+  if (!obj || typeof obj !== "object") {
+    if (obj === undefined || obj === null) return envelope(undefined, "неизвестная ошибка");
+    return jsonBlock(obj);
+  }
   const unwrap = (x: any): any => {
     if (!x || typeof x !== "object") return {};
     if (x.error && typeof x.error === "object") return { ...x, ...x.error };
@@ -112,17 +135,14 @@ export function formatExecutionError(input: unknown): string {
   };
   pushList(obj.errors);
   pushList(top.errors);
-  if (obj.error && typeof obj.error === "object") {
-    pushList(obj.error.errors);
-  }
+  if (obj.error && typeof obj.error === "object") pushList(obj.error.errors);
   const pickStr = (...vals: unknown[]): string | undefined => {
     for (const v of vals) if (typeof v === "string" && v.trim()) return v.trim();
     return undefined;
   };
-  let type = pickStr(top.type, top.name, obj.type, obj.name, list[0]?.type, list[0]?.name);
-  let message = pickStr(top.message, obj.message, list[0]?.message, list[0]?.msg, list[0]?.detail);
+  let type = pickStr(top.type, top.name, list[0]?.type, list[0]?.name);
+  let message = pickStr(top.message, list[0]?.message, list[0]?.msg, list[0]?.detail);
   if (!message && typeof obj.response === "object" && obj.response) {
-    // Some providers put the human message only in response.body JSON — parse error.message, never dump body.
     const body = (obj.response as any).body;
     if (typeof body === "string") {
       try {
@@ -136,10 +156,8 @@ export function formatExecutionError(input: unknown): string {
     }
   }
   if (type === "error" || type === "Error") type = undefined;
-  if (type && message) return `${clean(type, 120)} — ${clean(message)}`;
-  if (message) return clean(message);
-  if (type) return clean(type);
-  return "неизвестная ошибка";
+  if (type || message) return envelope(type, message);
+  return jsonBlock(obj);
 }
 
 /** Shorten a potentially huge command/resource for a compact card: first lines, capped by chars. */

@@ -494,32 +494,45 @@ test("MessageArchive: thread filter, edit/poll_answer events, retentionDays and 
   }
 });
 
-test("formatExecutionError: pretty type — message without raw JSON/response.body", () => {
+test("formatExecutionError: known schema -> structured envelope, unknown schema -> json code block", () => {
   const raw = {
     type: "provider.invalid-request",
     message: 'Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.',
     status: 400,
-    response: { body: '{\n "error": {"message":"SHOULD NOT APPEAR","type":"invalid_request_error"} }' },
+    response: { body: '{"error":{"type":"invalid_request_error","message":"SHOULD NOT APPEAR"}}' },
   };
+  const expectedEnvelope =
+    '⚠️ Ошибка выполнения\n' +
+    'type: provider.invalid-request\n' +
+    'message: Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.';
   const pretty = formatExecutionError(raw);
-  assert.equal(pretty, 'provider.invalid-request — Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.');
+  assert.equal(pretty, expectedEnvelope);
   assert.ok(!pretty.includes("SHOULD NOT APPEAR"));
   assert.ok(!pretty.includes("{"));
   // same JSON as string (as stored/logged)
-  assert.equal(formatExecutionError(JSON.stringify(raw)), pretty);
+  assert.equal(formatExecutionError(JSON.stringify(raw)), expectedEnvelope);
   // provider errors[] structure with newlines
   assert.equal(
     formatExecutionError({ type: "provider.error", errors: [{ type: "invalid_request_error", message: "Bad key\nline two" }] }),
-    "provider.error — Bad key line two",
+    "⚠️ Ошибка выполнения\ntype: provider.error\nmessage: Bad key line two",
   );
-  // body-only provider error: extract message, still no raw JSON
+  // body-only provider error: extract message, no raw JSON
   assert.equal(
     formatExecutionError({ status: 400, response: { body: '{"error":{"type":"invalid_request_error","message":"Model missing"}}' } }),
-    "invalid_request_error — Model missing",
+    "⚠️ Ошибка выполнения\ntype: invalid_request_error\nmessage: Model missing",
   );
-  // generic/truncation
-  assert.equal(formatExecutionError(new Error("boom")), "boom");
-  assert.equal(formatExecutionError(""), "неизвестная ошибка");
-  assert.ok(formatExecutionError({ message: "x".repeat(1000) }).endsWith("…"));
-  assert.ok(formatExecutionError({ message: "x".repeat(1000) }).length <= 300);
+  // simple message / Error
+  assert.equal(formatExecutionError(new Error("boom")), "⚠️ Ошибка выполнения\nmessage: boom");
+  assert.equal(formatExecutionError(""), "⚠️ Ошибка выполнения\nmessage: неизвестная ошибка");
+  // long message truncated
+  const longErr = formatExecutionError({ message: "x".repeat(1000) });
+  assert.ok(longErr.endsWith("…"));
+  assert.ok(longErr.length <= 340);
+  // UNKNOWN schema -> fenced json code block (not discarded)
+  const unknown = formatExecutionError({ weird: 1, detail: { a: [1, 2] } });
+  assert.ok(unknown.startsWith("⚠️ Ошибка выполнения\n\n```json\n"));
+  assert.ok(unknown.endsWith("\n```"));
+  assert.match(unknown, /"weird": 1/);
+  // malformed JSON string -> json code block too
+  assert.equal(formatExecutionError("{oops"), "⚠️ Ошибка выполнения\n\n```json\n{oops\n```");
 });

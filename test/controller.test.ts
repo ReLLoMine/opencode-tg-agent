@@ -1127,10 +1127,15 @@ test("execution errors go only to the owner private chat in human-readable form"
     const errMsgs = h.sent.filter((s) => /Ошибка выполнения/.test(s.text));
     assert.equal(errMsgs.length, 1);
     assert.equal(errMsgs[0].chatId, 200); // owner private chat only
-    assert.equal(errMsgs[0].text, '⚠️ Ошибка выполнения: provider.invalid-request — Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.');
+    assert.equal(
+      errMsgs[0].text,
+      '⚠️ Ошибка выполнения\n' +
+        'type: provider.invalid-request\n' +
+        'message: Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.',
+    );
     assert.equal(h.sent.some((s) => s.chatId === -100 && /Ошибка выполнения/.test(s.text)), false);
     assert.ok(!errMsgs[0].text.includes("SHOULD NOT LEAK BODY"));
-    assert.ok(!errMsgs[0].text.includes("{"));
+    assert.ok(!errMsgs[0].text.includes("response"));
     assert.equal(h.agent.activeTurn(), undefined);
     // owner private archive contains the error message, group archive does not
     assert.ok(h.archive.read({ chatId: 200 }).some((m) => /Ошибка выполнения/.test(m.text ?? "")));
