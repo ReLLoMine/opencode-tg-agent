@@ -2786,3 +2786,98 @@ test("telegram_context returns neighbor window and quotes the target message", a
     h.cleanup();
   }
 });
+
+test("telegram_history supports from/since/until/sort/limit filters", async () => {
+  const h = makeHarness();
+  try {
+    const day = (d: number, hour = 12) => Date.UTC(2026, 0, d, hour, 0, 0);
+    h.archive.append({ chatId: -100, messageId: 1, ts: day(1), direction: "in", userId: 7, userName: "Vasya (@vasya)", text: "привет мир" });
+    h.archive.append({ chatId: -100, messageId: 2, ts: day(2), direction: "out", text: "ответ агента" });
+    h.archive.append({ chatId: -100, messageId: 3, ts: day(3), direction: "in", userId: 8, userName: "Petya (@petya)", text: "привет снова" });
+    h.archive.append({ chatId: -100, messageId: 4, ts: day(4), direction: "in", userId: 7, userName: "Vasya (@vasya)", text: "финальное" });
+    h.archive.append({ chatId: 200, messageId: 5, ts: day(4), direction: "in", userId: 7, userName: "Vasya (@vasya)", text: "личное" });
+
+    let res = await h.agent.toolHistory({ chat: "work", from: "vasya" });
+    assert.match(res, /#1.*привет мир/);
+    assert.match(res, /#4.*финальное/);
+    assert.ok(!res.includes("#3") && !res.includes("#2") && !res.includes("личное"));
+
+    res = await h.agent.toolHistory({ chat: "work", from: "@petya" });
+    assert.match(res, /#3.*привет снова/);
+    assert.ok(!res.includes("#1"));
+    res = await h.agent.toolHistory({ chat: "work", from: "8" });
+    assert.match(res, /#3/);
+    assert.ok(!res.includes("#1"));
+    res = await h.agent.toolHistory({ chat: "work", from: "agent" });
+    assert.match(res, /#2.*ответ агента/);
+    assert.ok(!res.includes("#1"));
+
+    res = await h.agent.toolHistory({ chat: "work", since: "2026-01-02", until: "2026-01-03" });
+    assert.match(res, /#2/);
+    assert.match(res, /#3/);
+    assert.ok(!res.includes("#1") && !res.includes("#4"));
+    // until date includes the whole day
+    res = await h.agent.toolHistory({ chat: "work", since: "2026-01-04", until: "2026-01-04" });
+    assert.match(res, /#4/);
+    assert.ok(!res.includes("#3"));
+
+    // numeric Unix seconds / ms and explicit sort
+    res = await h.agent.toolHistory({ chat: "work", since: day(2) / 1000, until: day(4) });
+    assert.match(res, /#2/);
+    assert.match(res, /#4/);
+    assert.ok(!res.includes("#1"));
+    res = await h.agent.toolHistory({ chat: "work", limit: 2, sort: "desc" });
+    const i4 = res.indexOf("#4");
+    const i3 = res.indexOf("#3");
+    assert.ok(i4 >= 0 && i3 > i4, "desc: newest first");
+    assert.ok(!res.includes("#2"));
+    await assert.rejects(() => h.agent.toolHistory({ chat: "work", since: "nope" }), /invalid date/);
+    await assert.rejects(() => h.agent.toolHistory({ chat: "work", sort: "sideways" }), /sort must be/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_search supports from/since/until/sort and long outputs are truncated with …ещё N", async () => {
+  const h = makeHarness();
+  try {
+    const day = (d: number) => Date.UTC(2026, 0, d, 12, 0, 0);
+    h.archive.append({ chatId: -100, messageId: 10, ts: day(1), direction: "in", userId: 7, userName: "Vasya", text: "общее слово первое" });
+    h.archive.append({ chatId: -100, messageId: 11, ts: day(2), direction: "in", userId: 8, userName: "Petya", text: "общее слово второе" });
+    h.archive.append({ chatId: -100, messageId: 12, ts: day(3), direction: "in", userId: 7, userName: "Vasya", text: "общее слово третье" });
+    let res = await h.agent.toolSearch({ query: "общее слово", from: "vasya", since: "2026-01-01", until: "2026-01-03" });
+    assert.match(res, /#10/);
+    assert.match(res, /#12/);
+    assert.ok(!res.includes("#11"));
+    res = await h.agent.toolSearch({ query: "общее слово", sort: "desc", limit: 2 });
+    assert.ok(res.indexOf("#12") < res.indexOf("#11"));
+    assert.ok(!res.includes("#10"));
+    res = await h.agent.toolSearch({ query: "общее слово", sort: "asc", limit: 2 });
+    assert.ok(res.indexOf("#10") < res.indexOf("#11"));
+    assert.ok(!res.includes("#12"));
+    res = await h.agent.toolSearch({ query: "общее слово", from: "8" });
+    assert.match(res, /#11/);
+    assert.ok(!res.includes("#10"));
+
+    // many long matching messages -> history and search output capped at 4000 chars with omitted count
+    for (let id = 100; id < 150; id++) {
+      h.archive.append({
+        chatId: 200,
+        messageId: id,
+        ts: day(1) + id,
+        direction: "in",
+        userId: 7,
+        userName: "Vasya",
+        text: "длинный текст " + "я".repeat(110),
+      });
+    }
+    const hist = String(await h.agent.toolHistory({ chat: "me", limit: 100 }));
+    assert.ok(hist.length <= 4000, `history length ${hist.length}`);
+    assert.match(hist, /…ещё \d+/);
+    const found = String(await h.agent.toolSearch({ query: "длинный", chat: "me", limit: 50 }));
+    assert.ok(found.length <= 4000, `search length ${found.length}`);
+    assert.match(found, /…ещё \d+/);
+  } finally {
+    h.cleanup();
+  }
+});

@@ -323,7 +323,10 @@ export default Plugin.define({
         name: "history",
         description:
           "Read recent archived Telegram messages of an approved chat (default: the origin chat). " +
-          "Use beforeMessageId to page backwards.",
+          "Supports filters: from (author name/@username/user id, substring/case-insensitive), since/until " +
+          "(ISO date/time, YYYY-MM-DD, Unix seconds/ms; until includes the whole date), before (message_id), " +
+          "thread, limit, sort (asc|desc; default latest N in chronological order). Output is capped at ~4000 chars " +
+          'with a "…ещё N" note.',
         input: {
           type: "object",
           properties: {
@@ -331,6 +334,10 @@ export default Plugin.define({
             before: { type: "number", description: "Only messages with message_id below this value" },
             limit: { type: "number", description: "How many messages (1-100, default 20)" },
             thread: { type: "number", description: "Optional forum topic (message_thread_id) filter" },
+            from: { type: "string", description: "Author filter: name, @username or user id (case-insensitive substring)" },
+            since: { type: "string", description: "Start date/time (ISO, YYYY-MM-DD, Unix seconds/ms)" },
+            until: { type: "string", description: "End date/time (ISO, YYYY-MM-DD, Unix seconds/ms; date includes whole day)" },
+            sort: { type: "string", enum: ["asc", "desc"], description: "Result order (default: chronological asc for latest N)" },
           },
           additionalProperties: false,
         },
@@ -380,14 +387,19 @@ export default Plugin.define({
         name: "search",
         description:
           "Full-text substring search over the Telegram message archive (all approved chats, or one chat). " +
-          "All query terms must match; results are chronological.",
+          "All query terms must match; supports from/since/until filters, limit and sort (asc|desc). " +
+          'Output is capped at ~4000 chars with a "…ещё N" note.',
         input: {
           type: "object",
           properties: {
             query: { type: "string", description: "Words to search for" },
             chat: { type: "string", description: "Optional alias or chat_id to limit the search" },
-            limit: { type: "number", description: "Max hits (default 20)" },
+            limit: { type: "number", description: "Max hits (1-50, default 20)" },
             thread: { type: "number", description: "Optional forum topic (message_thread_id) filter" },
+            from: { type: "string", description: "Author filter: name, @username or user id (case-insensitive substring)" },
+            since: { type: "string", description: "Start date/time (ISO, YYYY-MM-DD, Unix seconds/ms)" },
+            until: { type: "string", description: "End date/time (ISO, YYYY-MM-DD, Unix seconds/ms; date includes whole day)" },
+            sort: { type: "string", enum: ["asc", "desc"], description: "Result order (default: chronological asc for latest N)" },
           },
           required: ["query"],
           additionalProperties: false,

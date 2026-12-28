@@ -12,6 +12,8 @@ import {
   canonicalAllowedReaction,
   formatChatsMd,
   formatExecutionError,
+  joinLinesTruncated,
+  parseArchiveDateBound,
   formatPendingMd,
   HELP_TEXT_MD,
   mdSafeText,
@@ -651,4 +653,27 @@ test("parseTgMessage extracts group->supergroup migration service fields", () =>
   assert.equal(down.chatId, -1005905151819);
   assert.equal(down.migrateFromChatId, -5300076476);
   assert.equal(down.migrateToChatId, undefined);
+});
+
+test("archive date bounds and truncated line joining helpers", () => {
+  assert.equal(parseArchiveDateBound(undefined), undefined);
+  assert.equal(parseArchiveDateBound(""), undefined);
+  assert.equal(parseArchiveDateBound("2026-01-02"), Date.UTC(2026, 0, 2, 0, 0, 0, 0));
+  assert.equal(parseArchiveDateBound("2026-01-02", true), Date.UTC(2026, 0, 2, 23, 59, 59, 999));
+  assert.equal(parseArchiveDateBound("2026-01-02T03:04:05Z"), Date.UTC(2026, 0, 2, 3, 4, 5, 0));
+  assert.equal(parseArchiveDateBound(1_700_000_000), 1_700_000_000_000);
+  assert.equal(parseArchiveDateBound("1700000000"), 1_700_000_000_000);
+  assert.equal(parseArchiveDateBound(1_700_000_000_123), 1_700_000_000_123);
+  assert.equal(parseArchiveDateBound(500), 500);
+  assert.throws(() => parseArchiveDateBound("not-a-date"), /invalid date/);
+  assert.throws(() => parseArchiveDateBound("2026-02-31"), /invalid date/);
+
+  const short = joinLinesTruncated(["a", "b", "c"], 4000);
+  assert.equal(short, "a\nb\nc");
+  const lines = Array.from({ length: 100 }, (_, i) => `#${i} ` + "x".repeat(80));
+  const cut = joinLinesTruncated(lines, 4000);
+  assert.ok(cut.length <= 4000, `length ${cut.length}`);
+  assert.match(cut, /\n…ещё \d+$/);
+  const n = Number(cut.match(/…ещё (\d+)/)![1]);
+  assert.ok(n > 0 && n < 100);
 });

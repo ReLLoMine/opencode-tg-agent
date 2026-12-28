@@ -29,7 +29,9 @@ import {
   describeFormFields,
   formatExecutionError,
   formatHistoryLine,
+  joinLinesTruncated,
   markdownToHtml,
+  parseArchiveDateBound,
   parseFormAnswer,
   parseTgMessage,
   parseTgReaction,
@@ -2940,17 +2942,39 @@ export class TgAgent {
     return this.resolveTargets(String(chat))[0];
   }
 
-  async toolHistory(input: { chat?: string; before?: number; limit?: number; thread?: number }): Promise<string> {
+  async toolHistory(input: {
+    chat?: string;
+    before?: number;
+    limit?: number;
+    thread?: number;
+    from?: string;
+    since?: string | number;
+    until?: string | number;
+    sort?: string;
+  }): Promise<string> {
     await this.refreshState();
     const target = this.resolveHistoryChat(input?.chat);
-    const msgs = this.archive.read({
+    const from = typeof input?.from === "string" && input.from.trim() ? input.from.trim() : undefined;
+    const since = parseArchiveDateBound(input?.since, false);
+    const until = parseArchiveDateBound(input?.until, true);
+    const sort = input?.sort === undefined || input.sort === null || input.sort === "" ? undefined : String(input.sort).toLowerCase();
+    if (sort !== undefined && sort !== "asc" && sort !== "desc") throw new Error('sort must be "asc" or "desc"');
+    const msgs = this.archive.query({
       chatId: target.chatId,
       beforeMessageId: input?.before ? Number(input.before) : undefined,
       limit: input?.limit ? Number(input.limit) : 20,
-      threadId: input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) ? Number(input.thread) : undefined,
+      threadId:
+        input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread))
+          ? Number(input.thread)
+          : undefined,
+      from,
+      since,
+      until,
+      sort: sort as "asc" | "desc" | undefined,
     });
     if (msgs.length === 0) return `История чата ${target.alias} пуста.`;
-    return `История ${target.alias} (${target.chatId}):\n${msgs.map(formatHistoryLine).join("\n")}`;
+    const lines = [`История ${target.alias} (${target.chatId}):`, ...msgs.map(formatHistoryLine)];
+    return joinLinesTruncated(lines, 4000);
   }
 
   /** New archived messages in a chat after a per-chat cursor persisted in KV storage. */
@@ -3016,17 +3040,44 @@ export class TgAgent {
     return `Контекст ${target.alias} (chat_id ${target.chatId}) вокруг #${messageId}:\n${lines.join("\n")}`;
   }
 
-  async toolSearch(input: { query?: string; chat?: string; limit?: number; thread?: number }): Promise<string> {
+  async toolSearch(input: {
+    query?: string;
+    chat?: string;
+    limit?: number;
+    thread?: number;
+    from?: string;
+    since?: string | number;
+    until?: string | number;
+    sort?: string;
+  }): Promise<string> {
     await this.refreshState();
     const query = String(input?.query ?? "").trim();
     if (!query) throw new Error("query is required");
     let chatId: number | undefined;
     if (input?.chat && String(input.chat).trim() !== "") chatId = this.resolveTargets(String(input.chat))[0].chatId;
-    const threadId = input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread)) ? Number(input.thread) : undefined;
-    const hits = this.archive.search({ chatId, query, limit: input?.limit ? Number(input.limit) : 20, threadId });
+    const threadId =
+      input?.thread !== undefined && input?.thread !== null && Number.isFinite(Number(input.thread))
+        ? Number(input.thread)
+        : undefined;
+    const from = typeof input?.from === "string" && input.from.trim() ? input.from.trim() : undefined;
+    const since = parseArchiveDateBound(input?.since, false);
+    const until = parseArchiveDateBound(input?.until, true);
+    const sort = input?.sort === undefined || input.sort === null || input.sort === "" ? undefined : String(input.sort).toLowerCase();
+    if (sort !== undefined && sort !== "asc" && sort !== "desc") throw new Error('sort must be "asc" or "desc"');
+    const hits = this.archive.query({
+      chatId,
+      query,
+      limit: input?.limit ? Number(input.limit) : 20,
+      threadId,
+      from,
+      since,
+      until,
+      sort: sort as "asc" | "desc" | undefined,
+    });
     if (hits.length === 0) return `Ничего не найдено по запросу "${query}".`;
     const aliasOf = (id: number) => this.access[String(id)]?.alias ?? String(id);
-    return hits.map((m) => `[${aliasOf(m.chatId)}] ${formatHistoryLine(m)}`).join("\n");
+    const lines = hits.map((m) => `[${aliasOf(m.chatId)}] ${formatHistoryLine(m)}`);
+    return joinLinesTruncated(lines, 4000);
   }
 
   // ------------------------------------------------------------- keepalive

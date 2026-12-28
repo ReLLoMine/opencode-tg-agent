@@ -127,6 +127,67 @@ export class MessageArchive {
     return out;
   }
 
+  /** Filtered archive query used by telegram_history/telegram_search (author/date/text/env filters). */
+  query(input: {
+    chatId?: number;
+    threadId?: number;
+    query?: string;
+    from?: string;
+    since?: number;
+    until?: number;
+    beforeMessageId?: number;
+    limit?: number;
+    sort?: "asc" | "desc";
+  }): ArchivedMsg[] {
+    const needle = input.query?.trim().toLowerCase() ?? "";
+    const terms = needle ? needle.split(/\s+/) : [];
+    const fromRaw = input.from?.trim().toLowerCase() ?? "";
+    const fromNeedle = fromRaw.replace(/^@/, "");
+    let all = this.readAll().filter((m) => {
+      if (input.chatId !== undefined && m.chatId !== input.chatId) return false;
+      if (input.threadId !== undefined && m.threadId !== input.threadId) return false;
+      if (input.beforeMessageId !== undefined && !(m.messageId < input.beforeMessageId)) return false;
+      if (input.since !== undefined && !(m.ts >= input.since)) return false;
+      if (input.until !== undefined && !(m.ts <= input.until)) return false;
+      if (fromRaw) {
+        const who =
+          m.userName ??
+          (m.direction === "out" ? "agent" : m.direction === "delete" || m.direction === "ask" ? "" : "");
+        const hay = `${who} ${m.userId ?? ""} ${m.forwardFrom ?? ""}`.toLowerCase();
+        if (!hay.includes(fromRaw) && !(fromNeedle && hay.includes(fromNeedle))) return false;
+      }
+      if (terms.length > 0) {
+        const reaction = m.reaction ? `${m.reaction.added.join(" ")} ${m.reaction.removed.join(" ")}` : "";
+        const kind =
+          m.direction === "delete"
+            ? "deleted delete"
+            : m.direction === "edit"
+              ? "edited edit"
+              : m.direction === "reaction"
+                ? "reaction"
+                : m.direction === "ask"
+                  ? "ask answer"
+                  : "";
+        const hay2 = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
+        if (!terms.every((t) => hay2.includes(t))) return false;
+      }
+      return true;
+    });
+    all.sort((a, b) => a.ts - b.ts || a.messageId - b.messageId);
+    const explicitLimit =
+      input.limit !== undefined && Number.isFinite(Number(input.limit))
+        ? Math.min(500, Math.max(1, Math.floor(Number(input.limit))))
+        : undefined;
+    if (input.sort === "desc") {
+      all.sort((a, b) => b.ts - a.ts || b.messageId - a.messageId);
+      return explicitLimit ? all.slice(0, explicitLimit) : all;
+    }
+    if (input.sort === "asc") {
+      return explicitLimit ? all.slice(0, explicitLimit) : all;
+    }
+    return explicitLimit ? all.slice(-explicitLimit) : all;
+  }
+
   /** All entries of a chat after a message id, chronological (newest capped at 100). */
   since(chatId: number, afterMessageId: number, limit = 100): ArchivedMsg[] {
     const all = this.readAll()

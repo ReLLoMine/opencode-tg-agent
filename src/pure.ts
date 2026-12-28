@@ -697,6 +697,67 @@ export function buildPromptText(origin: Origin, text: string): string {
   );
 }
 
+/** Parse a date/time filter bound for archive tools (ISO string, YYYY-MM-DD, Unix seconds or ms). */
+export function parseArchiveDateBound(value: unknown, endOfDay = false): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("invalid date bound");
+    return value >= 1e12 || value < 1e9 ? Math.floor(value) : Math.floor(value * 1000);
+  }
+  const raw = String(value).trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new Error(`invalid date "${raw}"`);
+    return n >= 1e12 || n < 1e9 ? Math.floor(n) : Math.floor(n * 1000);
+  }
+  const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnly) {
+    const y = Number(dateOnly[1]);
+    const mo = Number(dateOnly[2]);
+    const d = Number(dateOnly[3]);
+    const start = Date.UTC(y, mo - 1, d, 0, 0, 0, 0);
+    const check = new Date(start);
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+      throw new Error(`invalid date "${raw}"`);
+    }
+    return endOfDay ? start + 86_400_000 - 1 : start;
+  }
+  const parsed = Date.parse(raw);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`invalid date "${raw}": use ISO date/time or YYYY-MM-DD`);
+  }
+  return parsed;
+}
+
+/** Join output lines and cap the whole result at maxChars, appending "…ещё N" omitted lines. */
+export function joinLinesTruncated(lines: string[], maxChars = 4000): string {
+  const full = lines.join("\n");
+  if (full.length <= maxChars) return full;
+  const suffix = (n: number) => `\n…ещё ${n}`;
+  let used = 0;
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const sep = kept.length > 0 ? 1 : 0;
+    // Reserve room for the suffix, whose number of digits is unknown until we stop.
+    const maxBody = maxChars - 32;
+    if (used + sep + lines[i].length > maxBody) break;
+    used += sep + lines[i].length;
+    kept.push(lines[i]);
+  }
+  const omitted = lines.length - kept.length;
+  if (kept.length === 0) {
+    const first = lines[0] ?? "";
+    const room = Math.max(0, maxChars - suffix(omitted).length);
+    return first.slice(0, room) + suffix(omitted);
+  }
+  let text = kept.join("\n") + suffix(omitted);
+  if (text.length > maxChars) {
+    text = kept.join("\n").slice(0, Math.max(0, maxChars - suffix(omitted).length)) + suffix(omitted);
+  }
+  return text;
+}
+
 export function formatHistoryLine(m: ArchivedMsg): string {
   const d = new Date(m.ts);
   const ts = isNaN(d.getTime()) ? "?" : d.toISOString().replace("T", " ").slice(0, 16) + "Z";
