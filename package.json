@@ -7,7 +7,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "node --experimental-transform-types --test test/pure.test.ts test/controller.test.ts test/video_digest.test.ts test/media_plugin.test.ts",
+    "test": "node --experimental-transform-types --test test/pure.test.ts test/controller.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

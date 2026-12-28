@@ -10,13 +10,6 @@
         "sessionTitle": "Telegram Agent",
         "mediaDir": ".media/telegram"
       }
-    },
-    {
-      "package": "/absolute/path/to/opencode-tg-agent/media-plugin",
-      "options": {
-        "outDir": ".media/digests",
-        "toolsDir": ".tools"
-      }
     }
   ]
 }
