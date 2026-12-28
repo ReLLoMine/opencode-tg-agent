@@ -73,7 +73,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 - **Исходящие инструменты**: `telegram_send` (Markdown, `replyTo`, `quote` — reply-цитата,
   `thread`), `telegram_send_file` (файл/фото/документ/gif, `voice: true` — голосовое,
   `files: [...]` — альбом 2–10 через `sendMediaGroup`), `telegram_edit`, `telegram_delete`,
-  `telegram_pass`; typing-индикатор обновляется каждые `typingIntervalMs` (4 с) на длинных
+  `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
+  `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
+  (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
+  (`agent edited: …`, `agent deleted`); typing-индикатор обновляется каждые `typingIntervalMs` (4 с) на длинных
   ходах; в группах/топиках `message_thread_id` сохраняется и для ошибок/прерываний.
 - **Markdown**: `**bold**`, `*italic*`, `` `code` ``, блоки кода, ссылки, заголовки,
   `~~strike~~`, `||spoiler||` → `<tg-spoiler>`, цитаты `> ` → `<blockquote>`, таблицы →

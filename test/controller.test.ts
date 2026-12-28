@@ -1144,3 +1144,30 @@ test("execution errors go only to the owner private chat in human-readable form"
     h.cleanup();
   }
 });
+
+test("telegram_edit and telegram_delete are logged into archive (edit/delete events)", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 91, "контекст"));
+    await h.agent.toolEdit({ chat: "work", messageId: 77, text: "новый текст" });
+    await h.agent.toolDelete({ chat: "work", messageId: 77 });
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const hist = h.archive.read({ chatId: -100, limit: 100 });
+    const editEvent = hist.find((m) => m.direction === "edit" && m.messageId === 77);
+    assert.ok(editEvent, "edit event must be archived");
+    assert.equal(editEvent!.chatId, -100);
+    assert.equal(editEvent!.text, "новый текст");
+    assert.ok(typeof editEvent!.ts === "number" && editEvent!.ts > 0);
+    const delEvent = hist.find((m) => m.direction === "delete" && m.messageId === 77);
+    assert.ok(delEvent, "delete event must be archived");
+    assert.equal(delEvent!.chatId, -100);
+    assert.equal(delEvent!.text, undefined);
+    const lines = await h.agent.toolHistory({ chat: "work" });
+    assert.match(lines, /#77 agent edited: новый текст/);
+    assert.match(lines, /#77 agent deleted/);
+    const found = await h.agent.toolSearch({ query: "deleted" });
+    assert.match(found, /#77 agent deleted/);
+  } finally {
+    h.cleanup();
+  }
+});

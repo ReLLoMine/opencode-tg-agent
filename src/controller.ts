@@ -1545,6 +1545,13 @@ export class TgAgent {
       if (!(e instanceof TelegramError)) throw e;
       await this.api.editMessageText(target.chatId, messageId, text);
     }
+    this.archive.append({
+      chatId: target.chatId,
+      messageId,
+      ts: Date.now(),
+      direction: "edit",
+      text: text.trim(),
+    });
     return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) отредактировано.`;
   }
 
@@ -1554,6 +1561,12 @@ export class TgAgent {
     if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
     const target = this.resolveHistoryChat(input?.chat);
     await this.api.deleteMessage(target.chatId, messageId);
+    this.archive.append({
+      chatId: target.chatId,
+      messageId,
+      ts: Date.now(),
+      direction: "delete",
+    });
     return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) удалено.`;
   }
 

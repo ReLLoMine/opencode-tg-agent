@@ -536,3 +536,10 @@ test("formatExecutionError: known schema -> structured envelope, unknown schema 
   // malformed JSON string -> json code block too
   assert.equal(formatExecutionError("{oops"), "⚠️ Ошибка выполнения\n\n```json\n{oops\n```");
 });
+
+test("formatHistoryLine: outbound edit/delete events render as agent actions", () => {
+  const edit = formatHistoryLine({ chatId: -1, messageId: 77, ts: 0, direction: "edit", text: "новый текст" });
+  assert.match(edit, /#77 agent edited: новый текст/);
+  const del = formatHistoryLine({ chatId: -1, messageId: 77, ts: 0, direction: "delete" });
+  assert.match(del, /#77 agent deleted$/);
+});

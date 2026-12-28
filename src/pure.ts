@@ -454,7 +454,11 @@ export function buildPromptText(origin: Origin, text: string): string {
 export function formatHistoryLine(m: ArchivedMsg): string {
   const d = new Date(m.ts);
   const ts = isNaN(d.getTime()) ? "?" : d.toISOString().replace("T", " ").slice(0, 16) + "Z";
-  const isUser = m.direction === "in" || m.direction === "reaction" || m.direction === "edit" || m.direction === "poll_answer";
+  const isUser =
+    m.direction === "in" ||
+    m.direction === "reaction" ||
+    m.direction === "poll_answer" ||
+    (m.direction === "edit" && (m.userId !== undefined || m.userName !== undefined));
   const who = isUser ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
   const topic = m.threadId ? ` [topic=${m.threadId}]` : "";
   const fwd = m.forwardFrom ? ` [forwarded from ${m.forwardFrom}]` : "";
@@ -465,6 +469,9 @@ export function formatHistoryLine(m: ArchivedMsg): string {
   }
   if (m.direction === "edit") {
     return `${ts} #${m.messageId}${topic} ${who} edited: ${(m.text ?? "").trim() || "[empty]"}${fwd}`;
+  }
+  if (m.direction === "delete") {
+    return `${ts} #${m.messageId}${topic} ${who} deleted${(m.text ?? "").trim() ? `: ${m.text!.trim()}` : ""}`;
   }
   if (m.direction === "poll_answer") {
     return `${ts} #${m.messageId}${topic} ${who} poll_answer: ${(m.text ?? "").trim()}`;

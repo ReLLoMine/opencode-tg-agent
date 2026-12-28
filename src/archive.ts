@@ -141,7 +141,8 @@ export class MessageArchive {
     );
     const hits = all.filter((m) => {
       const reaction = m.reaction ? `${m.reaction.added.join(" ")} ${m.reaction.removed.join(" ")}` : "";
-      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""}`.toLowerCase();
+      const kind = m.direction === "delete" ? "deleted delete" : m.direction === "edit" ? "edited edit" : "";
+      const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
     hits.sort((a, b) => b.ts - a.ts);
