@@ -704,6 +704,7 @@ export function formatHistoryLine(m: ArchivedMsg): string {
     m.direction === "in" ||
     m.direction === "reaction" ||
     m.direction === "poll_answer" ||
+    m.direction === "ask" ||
     (m.direction === "edit" && (m.userId !== undefined || m.userName !== undefined));
   const who = isUser ? m.userName ?? `user${m.userId ?? "?"}` : "agent";
   const topic = m.threadId ? ` [topic=${m.threadId}]` : "";
@@ -721,6 +722,9 @@ export function formatHistoryLine(m: ArchivedMsg): string {
   }
   if (m.direction === "poll_answer") {
     return `${ts} #${m.messageId}${topic} ${who} poll_answer: ${(m.text ?? "").trim()}`;
+  }
+  if (m.direction === "ask") {
+    return `${ts} #${m.messageId}${topic} ${who} ask: ${(m.text ?? "").trim() || "[empty]"}`;
   }
   const body = m.text?.trim() || (m.media ? `[${m.media}]` : "[empty]");
   return `${ts} #${m.messageId}${topic} ${who}${fwd}: ${body}`;

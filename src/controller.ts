@@ -113,6 +113,26 @@ function emojiBase(e: string): string {
 }
 
 
+function callbackUserName(from: any): string {
+  if (!from) return "unknown";
+  const name = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || `id=${from.id ?? "?"}`;
+  return from.username ? `${name} (@${from.username})` : name;
+}
+
+interface PendingAsk {
+  token: string;
+  chatId: number;
+  messageId: number;
+  threadId?: number;
+  text: string;
+  options: string[];
+  multiple: boolean;
+  selected: Set<number>;
+  settled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  resolve: (result: string) => void;
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
@@ -158,6 +178,7 @@ export class TgAgent {
   private permByRequest = new Map<string, string>();
   private permissionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private forms = new Map<string, PendingForm>();
+  private pendingAsks = new Map<string, PendingAsk>();
   private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
   private messageDebounce = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
   private pollMeta = new Map<string, { chatId: number; messageId: number }>();
@@ -266,6 +287,14 @@ export class TgAgent {
     this.messageDebounce.clear();
     for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
     this.reactionTimers.clear();
+    for (const ask of this.pendingAsks.values()) {
+      if (ask.timer) clearTimeout(ask.timer);
+      if (!ask.settled) {
+        ask.settled = true;
+        ask.resolve("Плагин остановлен — ответ на вопрос не получен.");
+      }
+    }
+    this.pendingAsks.clear();
     for (const t of this.permissionTimers.values()) clearTimeout(t);
     this.permissionTimers.clear();
     // Best-effort cleanup before hot reload: clear in-flight/queued status reactions and remove
@@ -1366,7 +1395,132 @@ export class TgAgent {
       }
       return;
     }
+
+    if (data.startsWith("q:")) {
+      await this.handleAskCallback(cb, answer);
+      return;
+    }
     await answer();
+  }
+
+  private askKeyboard(ask: PendingAsk): InlineKeyboard {
+    const rows: InlineKeyboard = ask.options.map((opt, i) => [
+      {
+        text: (ask.multiple && ask.selected.has(i) ? "✅ " : "") + opt,
+        callback_data: `q:${ask.token}:${i}`,
+      },
+    ]);
+    if (ask.multiple) {
+      rows.push([
+        { text: "✅ Готово", callback_data: `q:${ask.token}:done` },
+        { text: "✖ Отмена", callback_data: `q:${ask.token}:cancel` },
+      ]);
+    }
+    return rows;
+  }
+
+  private askDisplayText(ask: PendingAsk): string {
+    const chosen = [...ask.selected]
+      .sort((a, b) => a - b)
+      .map((i) => ask.options[i])
+      .join(", ");
+    return ask.multiple && chosen ? `${ask.text}\n\nВыбрано: ${chosen}` : ask.text;
+  }
+
+  private async updateAskMessage(ask: PendingAsk): Promise<void> {
+    const md = markdownToHtml(this.askDisplayText(ask));
+    try {
+      await this.api.editMessageText(ask.chatId, ask.messageId, md, this.askKeyboard(ask), "HTML");
+    } catch {
+      await this.api
+        .editMessageText(ask.chatId, ask.messageId, this.askDisplayText(ask), this.askKeyboard(ask))
+        .catch(() => undefined);
+    }
+  }
+
+  private async finishAsk(
+    ask: PendingAsk,
+    summary: string,
+    archiveText: string,
+    actor?: { id?: number; name?: string },
+  ): Promise<void> {
+    if (ask.settled) return;
+    ask.settled = true;
+    if (ask.timer) clearTimeout(ask.timer);
+    this.pendingAsks.delete(ask.token);
+    const finalText = markdownToHtml(`${ask.text}\n\n${summary}`);
+    try {
+      await this.api.editMessageText(ask.chatId, ask.messageId, finalText, [], "HTML");
+    } catch {
+      await this.api.editMessageText(ask.chatId, ask.messageId, `${ask.text}\n\n${summary}`, []).catch(() => undefined);
+    }
+    this.archive.append({
+      chatId: ask.chatId,
+      messageId: ask.messageId,
+      ts: Date.now(),
+      direction: "ask",
+      userId: actor?.id,
+      userName: actor?.name ?? "system",
+      text: archiveText,
+      ...(ask.threadId ? { threadId: ask.threadId } : {}),
+    });
+    ask.resolve(summary);
+  }
+
+  private async handleAskCallback(
+    cb: any,
+    answer: (text?: string) => Promise<unknown>,
+  ): Promise<void> {
+    const data = String(cb?.data ?? "");
+    const [, token, action] = data.split(":");
+    const ask = this.pendingAsks.get(token);
+    if (!ask || ask.settled) {
+      return void (await answer("Устарело."));
+    }
+    if (action === "cancel") {
+      await answer("Отменено");
+      await this.finishAsk(
+        ask,
+        "Пользователь отменил выбор.",
+        "cancelled",
+        { id: cb.from?.id, name: callbackUserName(cb.from) },
+      );
+      return;
+    }
+    if (action === "done") {
+      if (!ask.multiple) return void (await answer("Недоступное действие."));
+      const chosen = [...ask.selected].sort((a, b) => a - b).map((i) => ask.options[i]);
+      const summary = chosen.length
+        ? `Пользователь выбрал: ${chosen.join(", ")}`
+        : "Пользователь ничего не выбрал.";
+      await answer(chosen.length ? "Готово" : "Ничего не выбрано");
+      await this.finishAsk(
+        ask,
+        summary,
+        chosen.length ? `selected: ${chosen.join(", ")}` : "selected: (none)",
+        { id: cb.from?.id, name: callbackUserName(cb.from) },
+      );
+      return;
+    }
+    const idx = Number(action);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= ask.options.length) {
+      return void (await answer("Неизвестный вариант."));
+    }
+    if (ask.multiple) {
+      if (ask.selected.has(idx)) ask.selected.delete(idx);
+      else ask.selected.add(idx);
+      await answer(ask.selected.has(idx) ? `Выбрано: ${ask.options[idx]}` : `Снято: ${ask.options[idx]}`);
+      await this.updateAskMessage(ask);
+      return;
+    }
+    const chosen = ask.options[idx];
+    await answer(`Выбрано: ${chosen}`);
+    await this.finishAsk(
+      ask,
+      `Пользователь выбрал: ${chosen}`,
+      `selected: ${chosen}`,
+      { id: cb.from?.id, name: callbackUserName(cb.from) },
+    );
   }
 
   private async newSession(by?: string): Promise<void> {
@@ -1879,7 +2033,7 @@ export class TgAgent {
     chatId: number,
     messageId: number,
     text: string,
-    opts: { mediaPath?: string; threadId?: number; replyTo?: number } = {},
+    opts: { mediaPath?: string; threadId?: number; replyTo?: number; event?: string } = {},
   ): void {
     this.archive.append({
       chatId,
@@ -1887,6 +2041,7 @@ export class TgAgent {
       ts: Date.now(),
       direction: "out",
       text,
+      ...(opts.event ? { event: opts.event } : {}),
       ...(opts.mediaPath ? { mediaPath: opts.mediaPath } : {}),
       ...(opts.threadId ? { threadId: opts.threadId } : {}),
       ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
@@ -2663,7 +2818,7 @@ export class TgAgent {
       const what = emoji ? `поставить реакцию ${emoji}` : "снять реакцию";
       throw new Error(
         `Не удалось ${what} на сообщении ${messageId} в ${target.alias} (chat_id ${target.chatId}): ` +
-          "Telegram отклонил setMessageReaction (подробности в логе). Статус-реакции (👀 и т.п.) снимаются как обычно.",
+          "Telegram отклонил setMessageReaction (подробности в логе). Статус-реакции снимаются как обычно.",
       );
     }
     key = `${target.chatId}:${messageId}`;
@@ -2691,6 +2846,80 @@ export class TgAgent {
     return emoji
       ? `Реакция ${emoji} поставлена на сообщение ${messageId} в ${target.alias}.`
       : `Реакция снята с сообщения ${messageId} в ${target.alias}.`;
+  }
+
+  /** Ask the user a question with inline buttons; wait for one/multiple callbacks or timeout. */
+  async toolAsk(input: {
+    text?: string;
+    options?: string[];
+    multiple?: boolean;
+    to?: string;
+    chat?: string;
+    thread?: number;
+    timeoutSec?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const rawText = String(input?.text ?? "").trim();
+    if (!rawText) throw new Error("text is required");
+    if (!Array.isArray(input?.options)) throw new Error("options must be a non-empty array of strings");
+    const options = input.options.map((o) => String(o ?? "").trim());
+    if (options.length === 0) throw new Error("options must contain at least one option");
+    if (options.length > 20) throw new Error("options supports at most 20 options");
+    if (options.some((o) => !o)) throw new Error("options must not contain empty values");
+    const multiple = input?.multiple === true;
+    const target = this.resolveTargets(input?.to ?? input?.chat ?? "origin")[0];
+    const threadId = this.threadFor(target, input?.thread);
+    const rawTimeout = Number(input?.timeoutSec);
+    const timeoutSec =
+      Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(3600, Math.max(0.01, rawTimeout)) : 60;
+    const timeoutMs = Math.max(10, Math.round(timeoutSec * 1000));
+
+    let token = shortToken(8);
+    while (this.pendingAsks.has(token)) token = shortToken(8);
+    const ask: PendingAsk = {
+      token,
+      chatId: target.chatId,
+      messageId: 0,
+      threadId,
+      text: rawText,
+      options,
+      multiple,
+      selected: new Set<number>(),
+      settled: false,
+      resolve: () => undefined,
+    };
+    const keyboard = this.askKeyboard(ask);
+    let sentRes;
+    try {
+      sentRes = await this.withChatMigration(target.chatId, (id) =>
+        this.api.sendMessage(id, markdownToHtml(rawText), {
+          keyboard,
+          parseMode: "HTML",
+          threadId,
+        }),
+      );
+    } catch (e) {
+      if (telegramMigrationTarget(e) || !(e instanceof TelegramError)) throw e;
+      sentRes = await this.withChatMigration(target.chatId, (id) =>
+        this.api.sendMessage(id, rawText, { keyboard, threadId }),
+      );
+    }
+    target.chatId = sentRes.chatId;
+    ask.chatId = sentRes.chatId;
+    ask.messageId = sentRes.result.message_id;
+    this.appendOutbound(ask.chatId, ask.messageId, rawText, { threadId, event: "ask" });
+    const turn = this.activeTurn();
+    if (turn) turn.explicit = true;
+
+    const result = await new Promise<string>((resolve) => {
+      ask.resolve = resolve;
+      this.pendingAsks.set(token, ask);
+      ask.timer = setTimeout(() => {
+        const timeoutSummary = `Пользователь не ответил (таймаут ${timeoutSec} с).`;
+        void this.finishAsk(ask, timeoutSummary, "timeout");
+      }, timeoutMs);
+    });
+    return result;
   }
 
   toolPass(): string {

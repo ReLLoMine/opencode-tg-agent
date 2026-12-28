@@ -34,8 +34,9 @@ function makeHarness() {
     archiveRetentionDays: 0,
     typingIntervalMs: 4000,
   };
-  const sent: Array<{ chatId: number; text: string; opts: any }> = [];
+  const sent: Array<{ chatId: number; text: string; opts: any; messageId: number }> = [];
   const edits: Array<{ chatId: number; messageId: number; text: string }> = [];
+  const editKeyboards: Array<{ chatId: number; messageId: number; keyboard: any }> = [];
   const deleted: Array<{ chatId: number; messageId: number }> = [];
   const callbacks: string[] = [];
   const reactions: Array<{ chatId: number; messageId: number; emoji: string }> = [];
@@ -62,11 +63,13 @@ function makeHarness() {
       return [];
     },
     sendMessage: async (chatId: number, text: string, opts: any = {}) => {
-      sent.push({ chatId, text, opts });
-      return { message_id: ++nextMsgId };
+      const id = ++nextMsgId;
+      sent.push({ chatId, text, opts, messageId: id });
+      return { message_id: id };
     },
     editMessageText: async (chatId: number, messageId: number, text: string, _kb?: any, parseMode?: string) => {
       edits.push({ chatId, messageId, text });
+      editKeyboards.push({ chatId, messageId, keyboard: _kb });
       media.push({ kind: "edit", chatId, messageId, text, parseMode });
     },
     deleteMessage: async (chatId: number, messageId: number) => {
@@ -189,7 +192,7 @@ function makeHarness() {
     ...extra,
   });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { agent, ctx, cfg, api, sent, edits, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, knownSessions, interrupts, switches, archive, msg, cleanup };
+  return { agent, ctx, cfg, api, sent, edits, editKeyboards, deleted, callbacks, reactions, media, chatActions, botCalls, prompts, permReplies, formReplies, synthetics, knownSessions, interrupts, switches, archive, msg, cleanup };
 }
 
 test("approved chat message triggers one session; replies go only through tools", async () => {
@@ -2546,6 +2549,156 @@ test("message debounce can be disabled with messageDebounceMs=0 and flushes befo
     assert.ok(h.sent.some((x) => /Агент в Telegram/.test(x.text)));
   } finally {
     await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("telegram_ask single: inline buttons with one-time token, resolves answer, removes keyboard, archives", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 950, "запрос"));
+    const p = h.agent.toolAsk({
+      text: "Выбери **вариант**",
+      options: ["Альфа", "Бета", "Гамма"],
+      timeoutSec: 5,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const askMsg = h.sent.find((x) => x.opts?.keyboard)!;
+    assert.ok(askMsg, "ask message with keyboard sent");
+    assert.equal(askMsg.chatId, -100);
+    assert.match(askMsg.text, /<b>вариант<\/b>/);
+    const kb = askMsg.opts.keyboard;
+    assert.equal(kb.length, 3);
+    assert.deepEqual(kb.map((row: any[]) => row[0].text), ["Альфа", "Бета", "Гамма"]);
+    const data = kb[1][0].callback_data as string;
+    assert.match(data, /^q:[A-Za-z0-9_-]+:1$/);
+    const token = data.split(":")[1];
+    assert.ok(h.agent.pendingAsks.has(token));
+
+    await h.agent.handleUpdate({
+      callback_query: {
+        id: "cb1",
+        from: { id: 7, first_name: "Vasya", username: "vasya" },
+        message: { chat: { id: -100, type: "supergroup" }, message_id: askMsg.messageId },
+        data,
+      },
+    });
+    const res = await p;
+    assert.match(res, /Пользователь выбрал: Бета/);
+    assert.equal(h.agent.pendingAsks.size, 0);
+    const edit = h.editKeyboards.filter((e) => e.chatId === -100 && e.messageId === askMsg.messageId).at(-1)!;
+    assert.deepEqual(edit.keyboard, [], "buttons removed after answer");
+    assert.match(h.edits.at(-1)!.text, /Пользователь выбрал: Бета/);
+    assert.ok(h.callbacks.some((c) => c === "cb1:Выбрано: Бета"));
+    const hist = h.archive.read({ chatId: -100, limit: 100 });
+    assert.ok(hist.some((m) => m.direction === "out" && m.event === "ask" && /Выбери/.test(m.text ?? "")));
+    const ans = hist.find((m) => m.direction === "ask");
+    assert.ok(ans);
+    assert.match(ans!.text ?? "", /Бета/);
+    assert.equal(ans!.userName, "Vasya (@vasya)");
+    const histText = String(await h.agent.toolHistory({ chat: "work" }));
+    assert.match(histText.split("\n").find((l: string) => l.includes(" ask: ")) ?? "", /Vasya.*ask: selected: Бета/);
+
+    // one-time token: second click is stale and changes nothing
+    h.callbacks.length = 0;
+    await h.agent.handleUpdate({
+      callback_query: {
+        id: "cb2",
+        from: { id: 7, first_name: "Vasya" },
+        message: { chat: { id: -100, type: "supergroup" }, message_id: askMsg.messageId },
+        data,
+      },
+    });
+    assert.ok(h.callbacks.some((c) => /Устарело/.test(c)));
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("telegram_ask multiple: toggles several options and resolves with Готово; archived selection", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(200, 951, "выбор"));
+    const p = h.agent.toolAsk({
+      text: "Что берём?",
+      options: ["A", "B", "C"],
+      multiple: true,
+      timeoutSec: 5,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const askMsg = h.sent.find((x) => x.opts?.keyboard)!;
+    const kb = askMsg.opts.keyboard;
+    assert.equal(kb.length, 4); // 3 options + done/cancel
+    const token = String(kb[0][0].callback_data).split(":")[1];
+    const click = async (action: string, id: string) => {
+      await h.agent.handleUpdate({
+        callback_query: {
+          id,
+          from: { id: 7, first_name: "Vasya" },
+          message: { chat: { id: 200, type: "private" }, message_id: askMsg.messageId },
+          data: `q:${token}:${action}`,
+        },
+      });
+    };
+    await click("0", "m1");
+    await click("2", "m2");
+    // toggling updates the keyboard with checkmarks, not settled yet
+    assert.ok(h.agent.pendingAsks.has(token));
+    const midEdit = h.editKeyboards.filter((e) => e.messageId === askMsg.messageId).at(-1)!;
+    assert.equal(midEdit.keyboard[0][0].text, "✅ A");
+    assert.equal(midEdit.keyboard[2][0].text, "✅ C");
+
+    await click("done", "m3");
+    const res = await p;
+    assert.match(res, /Пользователь выбрал: A, C/);
+    assert.ok(!res.includes("B"));
+    assert.equal(h.agent.pendingAsks.size, 0);
+    const finalEdit = h.editKeyboards.filter((e) => e.messageId === askMsg.messageId).at(-1)!;
+    assert.deepEqual(finalEdit.keyboard, []);
+    const ans = h.archive.read({ chatId: 200, limit: 100 }).find((m) => m.direction === "ask")!;
+    assert.match(ans.text ?? "", /selected: A, C/);
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("telegram_ask timeout: resolves with timeout text, removes buttons, archives timeout; validates input", async () => {
+  const h = makeHarness();
+  try {
+    const p = h.agent.toolAsk({ text: "Ответишь?", options: ["Да", "Нет"], to: "me", timeoutSec: 0.03 });
+    const res = await p;
+    assert.match(res, /Пользователь не ответил \(таймаут 0\.03 с\)/);
+    assert.equal(h.agent.pendingAsks.size, 0);
+    const askMsg = h.sent.find((x) => /Ответишь/.test(x.text))!;
+    const edit = h.editKeyboards.filter((e) => e.chatId === 200 && e.messageId === askMsg.messageId).at(-1)!;
+    assert.deepEqual(edit.keyboard, []);
+    assert.match(h.edits.at(-1)!.text, /таймаут 0\.03 с/);
+    const ans = h.archive.read({ chatId: 200, limit: 100 }).find((m) => m.direction === "ask")!;
+    assert.equal(ans.text, "timeout");
+
+    await assert.rejects(() => h.agent.toolAsk({ text: "", options: ["A"] }), /text is required/);
+    await assert.rejects(() => h.agent.toolAsk({ text: "q", options: [] }), /at least one option/);
+    await assert.rejects(() => h.agent.toolAsk({ text: "q", options: "A" as any }), /non-empty array/);
+    await assert.rejects(() => h.agent.toolAsk({ text: "q", options: ["A", " "], timeoutSec: 1 }), /empty values/);
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("telegram_ask stop settles pending ask and clears timer", async () => {
+  const h = makeHarness();
+  try {
+    const p = h.agent.toolAsk({ text: "Ждём", options: ["A"], to: "me", timeoutSec: 5 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(h.agent.pendingAsks.size, 1);
+    await h.agent.stop();
+    const res = await p;
+    assert.match(res, /Плагин остановлен/);
+    assert.equal(h.agent.pendingAsks.size, 0);
+  } finally {
     h.cleanup();
   }
 });

@@ -280,6 +280,36 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "ask",
+        description:
+          "Ask the user a question with inline buttons in an approved chat and wait for the answer. " +
+          "options: array of button labels (1-20); multiple=true allows toggling several options with a Готово button " +
+          "(otherwise the first click resolves immediately). timeoutSec defaults to 60. Returns the selected option(s) " +
+          "or a timeout/cancel message. Buttons are removed after answer/timeout; question and answer are archived. " +
+          'Default chat: origin (override with to/chat alias or chat_id); optional forum thread.',
+        input: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Question text (Markdown supported)" },
+            options: {
+              type: "array",
+              items: { type: "string" },
+              description: "Answer buttons (1-20 non-empty labels)",
+            },
+            multiple: { type: "boolean", description: "Allow selecting several options; finish with Готово" },
+            to: { type: "string", description: 'Target: "origin", alias, or numeric chat_id (default origin)' },
+            chat: { type: "string", description: "Alias for to" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
+            timeoutSec: { type: "number", description: "Wait timeout in seconds (default 60, max 3600)" },
+          },
+          required: ["text", "options"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolAsk(input ?? {}) }),
+      });
+
+      editor.add({
         name: "pass",
         description:
           "Explicitly choose not to answer in this turn (stay silent). Use when the message is not addressed to " +

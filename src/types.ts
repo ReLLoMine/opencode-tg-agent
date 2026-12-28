@@ -55,7 +55,7 @@ export interface ArchivedMsg {
   chatId: ChatId;
   messageId: number;
   ts: number;
-  direction: "in" | "out" | "reaction" | "edit" | "delete" | "poll_answer";
+  direction: "in" | "out" | "reaction" | "edit" | "delete" | "poll_answer" | "ask";
   reaction?: { added: string[]; removed: string[] };
   userId?: number;
   userName?: string;

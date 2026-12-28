@@ -159,7 +159,9 @@ export class MessageArchive {
             ? "edited edit"
             : m.direction === "reaction"
               ? "reaction"
-              : "";
+              : m.direction === "ask"
+                ? "ask answer"
+                : "";
       const hay = `${m.text ?? ""} ${m.userName ?? ""} ${reaction} ${m.forwardFrom ?? ""} ${kind}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
