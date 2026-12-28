@@ -29,10 +29,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / ".tools"
 VENV_DIR = TOOLS_DIR / "venv"
-VENV_PY = VENV_DIR / "bin" / "python"
-VENV_YTDLP = VENV_DIR / "bin" / "yt-dlp"
+IS_WIN = os.name == "nt"
+VENV_PY = VENV_DIR / ("Scripts/python.exe" if IS_WIN else "bin/python")
+VENV_YTDLP = VENV_DIR / ("Scripts/yt-dlp.exe" if IS_WIN else "bin/yt-dlp")
 TINYASR_DIR = TOOLS_DIR / "tinyasr"
-TINYASR_CLI = TINYASR_DIR / "tinyasr_cli"
+TINYASR_CLI = TINYASR_DIR / ("tinyasr_cli.exe" if IS_WIN else "tinyasr_cli")
 TINYASR_MODEL = TINYASR_DIR / "models" / "en-ru-uk.tzf"
 TINYASR_VAD = TINYASR_DIR / "models" / "silero_vad.onnx"
 TINYASR_PARA = TINYASR_DIR / "models" / "tinypar.tpar"
@@ -53,6 +54,9 @@ def ensure_venv() -> bool:
         return VENV_PY.exists()
     except Exception:
         return False
+
+
+
 
 
 def pip_install(pkg: str, timeout: int = 300) -> bool:

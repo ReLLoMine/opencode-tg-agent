@@ -9,6 +9,10 @@
         "agent": "copilot",
         "sessionTitle": "Telegram Agent"
       }
+    },
+    {
+      "package": "/absolute/path/to/opencode-tg-agent/media-plugin",
+      "options": {}
     }
   ]
 }

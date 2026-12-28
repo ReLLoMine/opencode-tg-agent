@@ -7,9 +7,10 @@ import { join } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
 const SCRIPT = join(ROOT, "scripts", "video_digest.py");
+const PY = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 
 function have(bin: string): boolean {
-  return spawnSync(bin, ["-version"], { stdio: "ignore" }).status === 0 || spawnSync("which", [bin], { stdio: "ignore" }).status === 0;
+  return spawnSync(bin, ["-version"], { stdio: "ignore" }).status === 0;
 }
 
 test("video_digest.py: synthetic clip -> frames + contact sheet + markdown digest (no whisper)", { skip: !have("ffmpeg") }, () => {
@@ -28,7 +29,7 @@ test("video_digest.py: synthetic clip -> frames + contact sheet + markdown diges
     );
     assert.equal(gen.status, 0, gen.stderr);
     const out = join(dir, "out");
-    const r = spawnSync("python3", [SCRIPT, clip, "--out", out, "--interval", "1", "--no-whisper"], { encoding: "utf8", timeout: 120_000 });
+    const r = spawnSync(PY, [SCRIPT, clip, "--out", out, "--interval", "1", "--no-whisper"], { encoding: "utf8", timeout: 120_000 });
     assert.equal(r.status, 0, r.stderr);
     assert.ok(existsSync(join(out, "digest.md")));
     assert.ok(existsSync(join(out, "contact_sheet.jpg")));
@@ -52,7 +53,7 @@ g1 = [{"text":"And","start":0.48,"end":0.52},{"text":"so","start":0.8,"end":0.84
 g2 = [{"text":"Ask","start":3.52,"end":3.8},{"text":"not","start":4.32,"end":4.36},{"text":"what","start":5.44,"end":5.48}]
 print(json.dumps(vd.words_to_segments([g1, g2]), ensure_ascii=False))
 `;
-  const r = spawnSync("python3", ["-c", py], { encoding: "utf8", timeout: 30_000 });
+  const r = spawnSync(PY, ["-c", py], { encoding: "utf8", timeout: 30_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(JSON.parse(r.stdout), [
     { start: 0.48, end: 2.2, text: "And so my fellow Americans." },
@@ -61,7 +62,7 @@ print(json.dumps(vd.words_to_segments([g1, g2]), ensure_ascii=False))
 });
 
 test("video_digest.py: --asr auto uses built TinyASR when available", () => {
-  const cli = join(ROOT, ".tools", "tinyasr", "tinyasr_cli");
+  const cli = join(ROOT, ".tools", "tinyasr", process.platform === "win32" ? "tinyasr_cli.exe" : "tinyasr_cli");
   const model = join(ROOT, ".tools", "tinyasr", "models", "en-ru-uk.tzf");
   if (!existsSync(cli) || !existsSync(model)) {
     return; // skip: TinyASR not built on this machine (run scripts/build_tinyasr.sh)
@@ -77,7 +78,7 @@ test("video_digest.py: --asr auto uses built TinyASR when available", () => {
     );
     assert.equal(gen.status, 0, gen.stderr);
     const out = join(dir, "out");
-    const r = spawnSync("python3", [SCRIPT, clip, "--out", out, "--asr", "auto"], { encoding: "utf8", timeout: 120_000 });
+    const r = spawnSync(PY, [SCRIPT, clip, "--out", out, "--asr", "auto"], { encoding: "utf8", timeout: 120_000 });
     assert.equal(r.status, 0, r.stderr);
     const digest = readFileSync(join(out, "digest.md"), "utf8");
     assert.match(digest, /- ASR: транскрипт: tinyasr en-ru-uk \(en/);
@@ -93,7 +94,7 @@ test("video_digest.py: URL metadata pre-check refuses too-long video before down
     writeFileSync(fake, `#!/bin/sh\necho '{"title":"Long Lecture","uploader":"Uni","duration":3600,"filesize_approx":50000000}'\n`);
     chmodSync(fake, 0o755);
     const out = join(dir, "out");
-    const r = spawnSync("python3", [SCRIPT, "https://example.com/lecture", "--out", out, "--no-whisper"], {
+    const r = spawnSync(PY, [SCRIPT, "https://example.com/lecture", "--out", out, "--no-whisper"], {
       encoding: "utf8",
       timeout: 60_000,
       env: { ...process.env, YTDLP: fake },
@@ -115,7 +116,7 @@ test("video_digest.py: size pre-check also refuses before download", () => {
     writeFileSync(fake, `#!/bin/sh\necho '{"title":"Huge","uploader":"Uni","duration":60,"filesize_approx":900000000}'\n`);
     chmodSync(fake, 0o755);
     const out = join(dir, "out");
-    const r = spawnSync("python3", [SCRIPT, "https://example.com/huge", "--out", out, "--max-size-mb", "50", "--no-whisper"], {
+    const r = spawnSync(PY, [SCRIPT, "https://example.com/huge", "--out", out, "--max-size-mb", "50", "--no-whisper"], {
       encoding: "utf8",
       timeout: 60_000,
       env: { ...process.env, YTDLP: fake },

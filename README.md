@@ -96,6 +96,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
         "agent": "copilot",
         "sessionTitle": "Telegram Agent"
       }
+    },
+    {
+      "package": "/absolute/path/to/opencode-tg-agent/media-plugin",
+      "options": {}
     }
   ]
 }
@@ -105,10 +109,34 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
    возьмёт сессию и начнёт поллить бота. Напиши боту в личку: придёт код; одобри
    `/tg-approve <код>` в OpenCode (или нажми кнопку в карточке, если уже есть
    одобренный чат). После одобрения пиши задачи — агент отвечает через инструменты
-   `telegram_send` / `telegram_send_file` / `telegram_pass`.
+   `telegram_send` / `telegram_send_file` / `telegram_pass`. Для видео/голосовых/ссылок
+   агент вызывает инструмент `media_digest` (его даёт второй плагин `media-plugin`).
 
 Пилот из отдельного каталога работает с остальными проектами через абсолютные пути и
 `shell`; при желании локацию можно сделать корнем рабочих проектов.
+
+## Зависимости (Linux и Windows)
+
+| Зависимость | Зачем | Обязательна | Linux | Windows |
+|---|---|---|---|---|
+| **OpenCode V2** | хост плагинов и агента | да | `opencode` | `opencode.exe` |
+| **Node.js ≥ 20/24** + `npm install` в репо | типы/тесты, резолв `@opencode/plugin` локальными плагинами | да (dev) | nvm/пакет | nodejs.org; `npm install` в папке репо |
+| **Telegram bot token** | @BotFather | да | env `TG_AGENT_BOT_TOKEN` или `tokenFile` (chmod 600) | env или `tokenFile` (`~` раскрывается, в JSON путях экранируй `\\`) |
+| **Python ≥ 3.10** | `scripts/video_digest.py`, `scripts/build_tinyasr.py`, медиа-плагин | для медиа | `python3` | `python` (или `py -3`; можно задать `options.python`/`MEDIA_PYTHON`) |
+| **ffmpeg + ffprobe** в PATH | кадры, контактный лист, декод в 16 kHz | для медиа | `apt install ffmpeg` | распаковать/установить ffmpeg и добавить `bin` в PATH |
+| **yt-dlp** | скачивание видео по ссылке (с пре-чеком) | опционально | PATH или авто-`pip` в `.tools/venv` | PATH/`yt-dlp.exe` или авто-`pip` в `.tools\venv\Scripts` |
+| **faster-whisper** | ASR-бэкенд `whisper` (фолбэк) | опционально | авто-`pip` в `.tools/venv` (+ модели с HF) | авто-`pip` в `.tools\venv` |
+| **TinyASR**: Rust/cargo + C-компилятор | быстрый ASR `--asr tinyasr/auto` | опционально | rustup + `gcc` | rustup + **MinGW-w64 gcc** (или MSYS2); MSVC `cl` не скриптуется |
+| **GPL-замечание** | TinyASR-код/модели не в репо | — | `python3 scripts/build_tinyasr.py` → `.tools/tinyasr/` | `python scripts/build_tinyasr.py` → `.tools\\tinyasr\\` |
+
+- Пути по умолчанию: архив/медиа — Linux/macOS `$XDG_STATE_HOME/opencode/tg-agent/` (или
+  `~/.local/state/opencode/tg-agent/`), Windows `%LOCALAPPDATA%\opencode\tg-agent\`);
+  переопределяется `options.archiveFile`.
+- `bash scripts/build_tinyasr.sh` остался тонкой обёрткой для Linux/macOS; на Windows
+  запускай `python scripts/build_tinyasr.py`. Скрипты `scripts/*.py` не требуют bash/curl/gzip
+  (используется stdlib Python).
+- Проверка медиа-стека: `python scripts/video_digest.py --help`; `ffmpeg -version`;
+  `python scripts/build_tinyasr.py` (идемпотентно).
 
 ### Опции плагина (`options`)
 
@@ -133,10 +161,24 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 
 ## Видео, голосовые и ссылки
 
+Границы: Telegram-плагин отвечает только за Telegram и скачивание вложений (включая
+видео/video_note/voice/audio из чата через `getFile`), а разбор медиа и загрузка по
+ссылкам вынесены в отдельный плагин **`media-plugin/`** (`opencode-media-plugin`) с
+инструментом **`media_digest`** и в общий скрипт `scripts/video_digest.py`.
+
+Плагин `media-plugin` (`options`: `python` — интерпретатор, по умолчанию `MEDIA_PYTHON` /
+`python3` на *nix, `python` на Windows; `script` — путь к `video_digest.py`; `timeoutMs`) не
+зависит от Telegram и регистрирует tool `media_digest({source, out?, interval?, max_frames?,
+scene_threshold?, asr?, tinyasr_lang?, whisper_model?, max_height?, max_duration?,
+max_size_mb?, no_install?})`: для локального файла или URL запускает `video_digest.py` без
+shell и возвращает stdout + пути `digest.md` / `contact_sheet.jpg` + содержимое дайджеста.
+Агент вызывает его как обычный инструмент; путь к старому скрипту сохранён для
+обратной совместимости.
+
 Входящие `video` / `video_note` / `voice` / `audio` (и `photo` / `document`) скачиваются через
 `getFile` в `.../tg-agent/media/` (лимит Bot API ~20 МБ; большие пропускаются с пометкой в
 промпте). Фото/документы прикладываются как `files`, а для видео/голосовых в текст промпта
-добавляется путь к файлу и готовая команда разбора:
+добавляется только тип, путь и размер (`[вложение video: /path/file.mp4 (N МБ)]`):
 
 ```sh
 python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-frames 16]
@@ -157,9 +199,10 @@ python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-fra
 - **TinyASR** (Rust/C, GPL-3.0-or-later, INT4-пак `en-ru-uk` ~33 МБ) — основной бэкенд:
   `--asr auto` использует его, если собран (`.tools/tinyasr/`), иначе откатывается на
   whisper. Бинарь и модели в репозиторий **не вендорятся** (`.tools/` в `.gitignore`);
-  сборка/скачивание — `bash scripts/build_tinyasr.sh` (source с GitHub + `cargo build
-  --release --features c-api`, CLI-обёртка, модели `en-ru-uk.tzf` + `silero_vad.onnx` +
-  `tinypar.tpar` с HF `TelegramMessenger/TinyASR`). Язык распознавания задаётся один:
+  сборка/скачивание — `python scripts/build_tinyasr.py` (кросс-платформенно; `bash
+  scripts/build_tinyasr.sh` — обёртка для Linux/macOS): source с GitHub + `cargo build
+  --release --features c-api`, CLI-обёртка (gcc/MinGW), модели `en-ru-uk.tzf` +
+  `silero_vad.onnx` + `tinypar.tpar` с HF `TelegramMessenger/TinyASR`. Язык распознавания задаётся один:
   `--tinyasr-lang en|ru|uk` (по умолчанию `en`). Пример: на 11-секундном JFK-клипе
   (4 потока, CPU): tinyasr ≈0.31 с (0.52 с со всем запуском) vs faster-whisper base
   ≈2.2 с (2.6 с с загрузкой); whisper чуть аккуратнее с пунктуацией/регистром, tinyasr
@@ -176,8 +219,10 @@ python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-fra
 `.tools/venv`) с ограничением `--max-height` и прогоняет тот же дайджест. В `.tools/venv`
 при отсутствии тулзы ставятся автоматически (`pip install yt-dlp faster-whisper`).
 
-Пример для агента: `python3 scripts/video_digest.py "/path/to/media/clip.mp4" --out /tmp/clip_digest`,
-потом ответ через `telegram_send_file` (contact_sheet) + `telegram_send` (дайджест).
+Пример для агента: `media_digest({source: "/path/to/media/clip.mp4", out: "/tmp/clip_digest"})`
+(или `media_digest({source: "https://youtube.com/..."})`), потом ответ через
+`telegram_send_file` (contact_sheet) + `telegram_send` (дайджест). Запасной путь без
+media-плагина — `python scripts/video_digest.py "<path-or-url>" --out "<dir>"`.
 
 ## Команды бота
 
@@ -187,21 +232,28 @@ python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-fra
 ## Разработка
 
 ```sh
-npm test          # 16 тестов: pure + controller на фейковом Telegram/ctx
+npm test          # 53 теста: pure/controller (Telegram), media-plugin, video_digest
 npm run typecheck
 ```
 
 Устройство: `src/pure.ts` (чистые функции: парсинг, prompt, ответы форм),
 `src/archive.ts` (JSONL-архив), `src/telegram.ts` (Bot API через fetch),
 `src/controller.ts` (маршрутизация, ходы, события, карточки),
-`src/index.ts` (`Plugin.define` + tools + команда `tg-approve`).
+`src/index.ts` (`Plugin.define` + tools + команда `tg-approve`),
+`media-plugin/src/core.ts` + `index.ts` (инструмент `media_digest`),
+`scripts/video_digest.py`, `scripts/build_tinyasr.py`. Аудит и план —
+[`docs/audit-and-plan.md`](docs/audit-and-plan.md).
 
 ## Ограничения MVP
 
-- Входящие поддержаны для фото и документов; voice/video/sticker — нет. Исходящие —
-  текст/Markdown, фото и документы.
+- Входящие: текст/caption, фото, документы, видео, video_note, голосовые, audio, альбомы,
+  реакции, сервисные события участников. Не поддержаны: стикеры/анимации, опросы,
+  геолокация/контакты, edited_message (архивируется только оригинал), исходящие альбомы,
+  каналы, inline-режим. Полный приоритезированный список — `docs/audit-and-plan.md`.
 - `form`-карточки и pending permissions живут в памяти: после рестарта
   permission-карточка остаётся неотвеченной (её можно ответить из TUI), форма — нет.
 - Архив читается/ищется сканированием JSONL (без индекса), ретеншена нет.
 - Markdown-конвертер упрощённый (код, bold, italic, ссылки, заголовки); при ошибке
   Telegram-парсера сообщение уходит plain-текстом.
+- Windows: TinyASR собирается только GNU-тулчейном (rustup gnu + MinGW gcc); MSVC `cl`
+  не поддерживается скриптом сборки (при необходимости собери `tinyasr_cli` вручную).
