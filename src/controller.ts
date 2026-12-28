@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
@@ -484,9 +483,7 @@ export class TgAgent {
           files.push(res.file);
         } else {
           const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
-          mediaNotes.push(
-            `[вложение ${m.media}: ${res.path}${mb}; разбор: python3 "${this.digestScriptPath()}" "${res.path}"]`,
-          );
+          mediaNotes.push(`[вложение ${m.media}: ${res.path}${mb}]`);
         }
       } else if (!text) {
         await this.sendText(m.chatId, "Поддерживаются текст, фото, документы, видео и голосовые.");
@@ -593,9 +590,7 @@ export class TgAgent {
         files.push(res.file);
       } else {
         const mb = res.size ? ` (${(res.size / 1048576).toFixed(1)} МБ)` : "";
-        mediaNotes.push(
-          `[вложение ${mm.media}: ${res.path}${mb}; разбор: python3 "${this.digestScriptPath()}" "${res.path}"]`,
-        );
+        mediaNotes.push(`[вложение ${mm.media}: ${res.path}${mb}]`);
       }
     }
     const captions = msgs.map((x) => x.text.trim()).filter(Boolean);
@@ -626,14 +621,6 @@ export class TgAgent {
     };
     await this.trigger(origin, agentText, files.length > 0 ? files : undefined);
     await this.saveAccess();
-  }
-
-  private digestScriptPath(): string {
-    try {
-      return fileURLToPath(new URL("../scripts/video_digest.py", import.meta.url));
-    } catch {
-      return "scripts/video_digest.py";
-    }
   }
 
   private async fetchInboundMedia(

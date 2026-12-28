@@ -788,8 +788,8 @@ test("video and voice are downloaded to media dir and passed as path + digest co
     assert.equal(h.prompts.length, 1);
     const p = h.prompts[0];
     assert.equal(p.files, undefined); // video is not attached as model file: agent works via shell path
-    assert.match(p.text, /\[вложение video: .*_clip\.mp4/);
-    assert.match(p.text, /разбор: python3 ".*video_digest\.py"/);
+    assert.match(p.text, /\[вложение video: .*_clip\.mp4 \(0\.0 МБ\)\]/);
+    assert.ok(!p.text.includes("video_digest.py")); // Telegram plugin no longer embeds media pipeline commands
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
 
     await h.agent.handleMessage(
@@ -798,7 +798,7 @@ test("video and voice are downloaded to media dir and passed as path + digest co
     assert.equal(h.prompts.length, 2);
     assert.equal(h.prompts[1].files, undefined);
     assert.match(h.prompts[1].text, /\[вложение voice: .*_voice_71\.ogg/);
-    assert.match(h.prompts[1].text, /video_digest\.py/);
+    assert.ok(!h.prompts[1].text.includes("video_digest.py"));
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
 
     // >20 MB (Bot API getFile limit): skipped with a note, no download attempted
