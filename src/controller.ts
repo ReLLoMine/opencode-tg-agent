@@ -9,6 +9,7 @@ import {
   buildPromptText,
   chatKind,
   describeFormFields,
+  formatExecutionError,
   formatHistoryLine,
   markdownToHtml,
   parseFormAnswer,
@@ -322,7 +323,9 @@ export class TgAgent {
       }
       case "session.execution.failed": {
         const sid = String(d.sessionID ?? "");
-        if (this.turns.has(sid)) await this.finishTurn(sid, "error", describeError(d.error ?? d.message));
+        if (this.turns.has(sid)) {
+          await this.finishTurn(sid, "error", formatExecutionError(d.error ?? d.message ?? d));
+        }
         return;
       }
       case "permission.asked":
@@ -1069,7 +1072,13 @@ export class TgAgent {
         await this.sendText(chatId, "⏹ Прервано.", undefined, turn.origin.threadId);
       } else {
         await finishReaction("😢");
-        await this.sendText(chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`, undefined, turn.origin.threadId);
+        // Execution errors are private: send only to the owner's private chat, never to origin groups.
+        const owner = this.ownerChat();
+        if (owner) {
+          await this.sendText(owner.chatId, `⚠️ Ошибка выполнения: ${error ?? "неизвестная ошибка"}`);
+        } else {
+          this.warn("execution failed but no owner private chat is known:", error);
+        }
       }
     } catch (e) {
       this.warn("finishTurn projection failed:", describeError(e));

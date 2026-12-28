@@ -8,6 +8,7 @@ import {
   approvePending,
   buildPromptText,
   describeFormFields,
+  formatExecutionError,
   formatHistoryLine,
   markdownToHtml,
   parseFormAnswer,
@@ -491,4 +492,34 @@ test("MessageArchive: thread filter, edit/poll_answer events, retentionDays and 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("formatExecutionError: pretty type — message without raw JSON/response.body", () => {
+  const raw = {
+    type: "provider.invalid-request",
+    message: 'Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.',
+    status: 400,
+    response: { body: '{\n "error": {"message":"SHOULD NOT APPEAR","type":"invalid_request_error"} }' },
+  };
+  const pretty = formatExecutionError(raw);
+  assert.equal(pretty, 'provider.invalid-request — Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.');
+  assert.ok(!pretty.includes("SHOULD NOT APPEAR"));
+  assert.ok(!pretty.includes("{"));
+  // same JSON as string (as stored/logged)
+  assert.equal(formatExecutionError(JSON.stringify(raw)), pretty);
+  // provider errors[] structure with newlines
+  assert.equal(
+    formatExecutionError({ type: "provider.error", errors: [{ type: "invalid_request_error", message: "Bad key\nline two" }] }),
+    "provider.error — Bad key line two",
+  );
+  // body-only provider error: extract message, still no raw JSON
+  assert.equal(
+    formatExecutionError({ status: 400, response: { body: '{"error":{"type":"invalid_request_error","message":"Model missing"}}' } }),
+    "invalid_request_error — Model missing",
+  );
+  // generic/truncation
+  assert.equal(formatExecutionError(new Error("boom")), "boom");
+  assert.equal(formatExecutionError(""), "неизвестная ошибка");
+  assert.ok(formatExecutionError({ message: "x".repeat(1000) }).endsWith("…"));
+  assert.ok(formatExecutionError({ message: "x".repeat(1000) }).length <= 300);
 });

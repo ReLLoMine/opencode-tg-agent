@@ -1106,3 +1106,36 @@ test("outbound tools: quote/reply, edit, delete, album and voice", async () => {
     h.cleanup();
   }
 });
+
+test("execution errors go only to the owner private chat in human-readable form", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 95, "задача в группе"));
+    assert.equal(h.prompts.length, 1);
+    await h.agent.handleEvent({
+      type: "session.execution.failed",
+      data: {
+        sessionID: "s1",
+        error: {
+          type: "provider.invalid-request",
+          message: 'Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.',
+          status: 400,
+          response: { body: '{"error":{"type":"invalid_request_error","message":"SHOULD NOT LEAK BODY"}}' },
+        },
+      },
+    });
+    const errMsgs = h.sent.filter((s) => /Ошибка выполнения/.test(s.text));
+    assert.equal(errMsgs.length, 1);
+    assert.equal(errMsgs[0].chatId, 200); // owner private chat only
+    assert.equal(errMsgs[0].text, '⚠️ Ошибка выполнения: provider.invalid-request — Failed to load model "google/gemma-4-26b-a4b-qat". Error: Failed to load model.');
+    assert.equal(h.sent.some((s) => s.chatId === -100 && /Ошибка выполнения/.test(s.text)), false);
+    assert.ok(!errMsgs[0].text.includes("SHOULD NOT LEAK BODY"));
+    assert.ok(!errMsgs[0].text.includes("{"));
+    assert.equal(h.agent.activeTurn(), undefined);
+    // owner private archive contains the error message, group archive does not
+    assert.ok(h.archive.read({ chatId: 200 }).some((m) => /Ошибка выполнения/.test(m.text ?? "")));
+    assert.equal(h.archive.read({ chatId: -100 }).some((m) => /Ошибка выполнения/.test(m.text ?? "")), false);
+  } finally {
+    h.cleanup();
+  }
+});

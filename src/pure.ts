@@ -78,6 +78,70 @@ function mediaKindOfMessage(msg: any): string | undefined {
   return undefined;
 }
 
+/** Human-readable execution error: "type — message" from provider/error structures; never raw JSON/response.body. */
+export function formatExecutionError(input: unknown): string {
+  const clean = (s: string, max = 300) => {
+    const one = s.replace(/\s+/g, " ").trim();
+    return one.length > max ? one.slice(0, max - 1).trimEnd() + "…" : one;
+  };
+  let obj: any = input;
+  if (input instanceof Error) return clean(input.message || input.name || "неизвестная ошибка");
+  if (typeof input === "string") {
+    const s = input.trim();
+    if (!s) return "неизвестная ошибка";
+    if (s.startsWith("{") || s.startsWith("[")) {
+      try {
+        obj = JSON.parse(s);
+      } catch {
+        return clean(s);
+      }
+    } else {
+      return clean(s);
+    }
+  }
+  if (!obj || typeof obj !== "object") return "неизвестная ошибка";
+  const unwrap = (x: any): any => {
+    if (!x || typeof x !== "object") return {};
+    if (x.error && typeof x.error === "object") return { ...x, ...x.error };
+    return x;
+  };
+  const top = unwrap(obj);
+  const list: any[] = [];
+  const pushList = (v: any) => {
+    if (Array.isArray(v)) for (const e of v) list.push(unwrap(e));
+  };
+  pushList(obj.errors);
+  pushList(top.errors);
+  if (obj.error && typeof obj.error === "object") {
+    pushList(obj.error.errors);
+  }
+  const pickStr = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) if (typeof v === "string" && v.trim()) return v.trim();
+    return undefined;
+  };
+  let type = pickStr(top.type, top.name, obj.type, obj.name, list[0]?.type, list[0]?.name);
+  let message = pickStr(top.message, obj.message, list[0]?.message, list[0]?.msg, list[0]?.detail);
+  if (!message && typeof obj.response === "object" && obj.response) {
+    // Some providers put the human message only in response.body JSON — parse error.message, never dump body.
+    const body = (obj.response as any).body;
+    if (typeof body === "string") {
+      try {
+        const parsed = JSON.parse(body);
+        const inner = unwrap(parsed?.error ?? parsed);
+        if (!type) type = pickStr(inner?.type, inner?.name);
+        if (typeof inner?.message === "string") message = inner.message;
+      } catch {
+        // ignore non-JSON body
+      }
+    }
+  }
+  if (type === "error" || type === "Error") type = undefined;
+  if (type && message) return `${clean(type, 120)} — ${clean(message)}`;
+  if (message) return clean(message);
+  if (type) return clean(type);
+  return "неизвестная ошибка";
+}
+
 /** Shorten a potentially huge command/resource for a compact card: first lines, capped by chars. */
 export function shortenForCard(text: string, maxLines = 3, maxChars = 300): string {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
