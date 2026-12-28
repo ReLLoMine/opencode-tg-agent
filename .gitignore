@@ -11,3 +11,5 @@ media/
 coverage/
 .vscode/
 .idea/
+__pycache__/
+*.pyc
