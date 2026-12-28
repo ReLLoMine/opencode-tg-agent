@@ -282,17 +282,42 @@ export default Plugin.define({
       editor.add({
         name: "tts",
         description:
-          "Optional text-to-speech voice reply: synthesize text locally (espeak-ng/espeak or piper with TG_AGENT_PIPER_MODEL / " +
-          "TG_AGENT_TTS_BIN hook), convert to ogg/opus via ffmpeg libopus and send as Telegram voice via sendVoice. " +
-          "Default chat: origin; optional thread/replyTo. If no local TTS is installed returns a clear error (no heavy deps bundled).",
+          "Voice reply via local TTS: piper (preferred, Russian models) or espeak-ng/espeak fallback -> WAV -> ffmpeg " +
+          "(rubberband pitch/formant, EQ resonance, libopus) -> ogg/opus -> sendVoice. " +
+          "Options: engine (auto|piper|espeak-ng|espeak), voice (piper model alias e.g. irina/denis/natasha or path, " +
+          "or espeak voice e.g. ru / ru+f3), character/persona preset (neutral|cheerful|happy|calm|serious|strict|" +
+          "storyteller|narrator + Russian aliases; explicit options override preset), rate/speed (factor 0.25-4), " +
+          "pitch (semitones -24..24, rubberband formant mode), formant (preserved|shifted), resonance (EQ 300Hz dB -12..12), " +
+          "piper: length_scale (0.25-4, effective = length_scale/rate), noise_scale, noise_w, sentence_silence, speaker, volume; " +
+          "espeak: espeak_pitch (0-99), espeak_range (0-99), ssml (markup with -m). " +
+          "Default chat: origin; optional thread/replyTo. If no local TTS/model is available returns a clear error " +
+          "(no heavy deps bundled); configured via options.tts or TG_AGENT_PIPER_* / TG_AGENT_TTS_BIN.",
         input: {
           type: "object",
           properties: {
-            text: { type: "string", description: "Text to speak" },
+            text: { type: "string", description: "Text to speak (SSML when espeak + ssml=true)" },
             to: { type: "string", description: 'Target: "origin", alias, or numeric chat_id (default origin)' },
             chat: { type: "string", description: "Alias for to" },
             thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
             replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
+            engine: { type: "string", enum: ["auto", "piper", "espeak-ng", "espeak"], description: "TTS engine (default auto: piper then espeak fallback)" },
+            voice: { type: "string", description: "piper model alias/path (irina/denis/natasha/...) or espeak voice (ru, ru+f3)" },
+            character: { type: "string", description: "Voice character preset: neutral, cheerful/happy, calm, serious/strict, storyteller/narrator" },
+            persona: { type: "string", description: "Alias for character" },
+            speaker: { type: "number", description: "piper speaker id (for multi-speaker models)" },
+            rate: { type: "number", description: "Speed factor 0.25-4 (default 1; faster >1)" },
+            speed: { type: "number", description: "Alias for rate" },
+            pitch: { type: "number", description: "Pitch shift in semitones -24..24 (ffmpeg rubberband/asetrate)" },
+            formant: { type: "string", enum: ["preserved", "shifted"], description: "Formant mode for pitch shift (rubberband)" },
+            resonance: { type: "number", description: "Resonance/body EQ at 300Hz in dB -12..12" },
+            length_scale: { type: "number", description: "piper phoneme length scale 0.25-4 (effective = length_scale/rate)" },
+            noise_scale: { type: "number", description: "piper generator noise scale 0-2" },
+            noise_w: { type: "number", description: "piper phoneme width noise 0-2" },
+            sentence_silence: { type: "number", description: "piper silence after each sentence in seconds 0-5" },
+            volume: { type: "number", description: "Volume multiplier 0.1-3" },
+            espeak_pitch: { type: "number", description: "espeak-ng native pitch 0-99 (default 50)" },
+            espeak_range: { type: "number", description: "espeak-ng pitch range 0-99" },
+            ssml: { type: "boolean", description: "Interpret text as SSML markup (espeak -m)" },
           },
           required: ["text"],
           additionalProperties: false,

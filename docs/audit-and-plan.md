@@ -38,8 +38,10 @@
   статус-реакции (`reactions.working/queued/error`, `passReactionEmoji`);
 - стикеры/паки (`telegram_stickers`, `telegram_sticker`, `telegram_sticker_preview` с
   атласом), миграция группы в супергруппу (service-сообщение + retry по ошибке send);
-- опциональный TTS-хук `telegram_tts` (espeak-ng/espeak/piper → ffmpeg ogg/opus → sendVoice);
-  на GoodPC движок пока не установлен, хук возвращает понятную ошибку;
+- TTS `telegram_tts`: локально в `~/Workplace/Assistant/.tools/tts/` установлены piper 1.9.3
+  (ru-модели irina/denis/natasha) и espeak-ng 1.52 (fallback); опции voice/character/persona,
+  rate/speed, pitch/formant/resonance (rubberband/asetrate/EQ), length_scale/noise_scale/noise_w/
+  sentence_silence, espeak_pitch/espeak_range/ssml → ffmpeg ogg/opus → sendVoice;
 - Markdown: таблицы → `<pre>`, цитаты → `<blockquote>`, спойлеры, strikethrough;
 - ретеншн архива (`archiveMaxBytes`/`archiveRetentionDays`), `namespace` для инстансов;
 - кроссплатформенные относительные пути от каталога проекта (`mediaDir`, `archiveFile`).
@@ -51,5 +53,4 @@
   long-poll с лизой/ретраями/пейсингом достаточно (подробнее — README, раздел Webhook);
 - inline-режим, web apps, платежи/звёзды;
 - полноценный мультибот в одном процессе (`namespace` + отдельные инстансы — частичное решение);
-- редактирование/удаление старых записей архива (сейчас edit — отдельные события),
-  установка локального TTS-движка на хост (хук `telegram_tts` уже есть).
+- редактирование/удаление старых записей архива (сейчас edit — отдельные события).

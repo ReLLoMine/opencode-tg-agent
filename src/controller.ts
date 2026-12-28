@@ -44,6 +44,9 @@ import {
   resolveSessionArg,
   shortenForCard,
   splitText,
+  TTS_CHARACTER_ALIASES,
+  TTS_CHARACTER_PRESETS,
+  type TtsCharacterPreset,
   type InboundMessage,
 } from "./pure.ts";
 import {
@@ -2919,19 +2922,243 @@ export class TgAgent {
     });
   }
 
-  /** Optional local TTS hook: espeak-ng/espeak/piper -> wav -> ogg/opus via ffmpeg -> sendVoice. */
-  async toolTts(input: {
-    text?: string;
-    to?: string;
-    chat?: string;
-    thread?: number;
-    replyTo?: number;
-  } = {}): Promise<string> {
+  /** Optional local TTS hook: piper/espeak-ng/espeak -> wav -> ffmpeg (pitch/formant/EQ + ogg/opus) -> sendVoice. */
+  async toolTts(input: any = {}): Promise<string> {
     await this.refreshState();
     const text = String(input?.text ?? "").trim();
     if (!text) throw new Error("text is required");
     const target = this.resolveTargets(input?.to ?? input?.chat ?? "origin")[0];
     const threadId = this.threadFor(target, input?.thread);
+
+    const cfgT = (this.cfg.tts ?? {}) as any;
+    const env = process.env;
+    const locDir = typeof this.ctx.location?.directory === "string" ? this.ctx.location.directory : process.cwd();
+    const resolvePath = (raw: string): string => {
+      const e = expandHome(raw.trim());
+      return isAbsolute(e) ? e : resolve(locDir, e);
+    };
+    const resolveBin = (raw: string | undefined): string | undefined => {
+      if (!raw) return undefined;
+      const v = raw.trim();
+      if (!v) return undefined;
+      return v.includes("/") || v.startsWith("~") || v.startsWith(".") ? resolvePath(v) : v;
+    };
+    const firstStr = (...vals: unknown[]): string | undefined => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return undefined;
+    };
+    const firstNum = (...vals: unknown[]): number | undefined => {
+      for (const v of vals) {
+        if (v === undefined || v === null || v === "") continue;
+        const n = Number(v);
+        if (Number.isFinite(n)) return n;
+      }
+      return undefined;
+    };
+    const validateRange = (name: string, v: number, min: number, max: number): number => {
+      if (!Number.isFinite(v) || v < min || v > max) {
+        throw new Error(`${name} must be between ${min} and ${max}`);
+      }
+      return v;
+    };
+
+    // character/persona preset: preset defaults < config tts < direct tool options
+    const characterRaw = firstStr(input?.character, input?.persona, cfgT.character);
+    let characterName: string | undefined;
+    let preset: TtsCharacterPreset = {};
+    if (characterRaw) {
+      const norm = characterRaw.toLowerCase();
+      const key = TTS_CHARACTER_ALIASES[norm] ?? (TTS_CHARACTER_PRESETS[norm] ? norm : undefined);
+      if (!key) {
+        throw new Error(
+          `Неизвестный характер голоса "${characterRaw}". Доступны: ${Object.keys(TTS_CHARACTER_PRESETS).join(", ")} ` +
+            "(алиасы: happy/joyful, strict, narrator, весёлый, спокойный, строгий, рассказчик).",
+        );
+      }
+      characterName = key;
+      preset = TTS_CHARACTER_PRESETS[key] ?? {};
+    }
+
+    const rate = validateRange(
+      "rate/speed",
+      firstNum(input?.rate, input?.speed, cfgT.rate, cfgT.speed, preset.rate) ?? 1,
+      0.25,
+      4,
+    );
+    const pitch = validateRange(
+      "pitch",
+      firstNum(input?.pitch, cfgT.pitch, preset.pitch) ?? 0,
+      -24,
+      24,
+    );
+    const formantRaw = firstStr(input?.formant, cfgT.formant, preset.formant) ?? "preserved";
+    if (formantRaw !== "preserved" && formantRaw !== "shifted") {
+      throw new Error('formant must be "preserved" or "shifted"');
+    }
+    const formant: "preserved" | "shifted" = formantRaw;
+    const resonance = validateRange(
+      "resonance",
+      firstNum(input?.resonance, cfgT.resonance, preset.resonance) ?? 0,
+      -12,
+      12,
+    );
+    const lengthScaleRaw = firstNum(
+      input?.length_scale,
+      input?.lengthScale,
+      cfgT.length_scale,
+      cfgT.lengthScale,
+    );
+    const baseLengthScale = validateRange("length_scale", lengthScaleRaw ?? 1, 0.25, 4);
+    const effectiveLengthScale = baseLengthScale / rate;
+    if (effectiveLengthScale < 0.2 || effectiveLengthScale > 5) {
+      throw new Error("effective length_scale (length_scale/rate) must be between 0.2 and 5");
+    }
+    const noiseScaleRaw = firstNum(
+      input?.noise_scale,
+      input?.noiseScale,
+      cfgT.noise_scale,
+      cfgT.noiseScale,
+      preset.noise_scale,
+    );
+    const noiseScale = noiseScaleRaw === undefined ? undefined : validateRange("noise_scale", noiseScaleRaw, 0, 2);
+    const noiseWRaw = firstNum(input?.noise_w, input?.noiseW, cfgT.noise_w, cfgT.noiseW, preset.noise_w);
+    const noiseW = noiseWRaw === undefined ? undefined : validateRange("noise_w", noiseWRaw, 0, 2);
+    const sentenceSilenceRaw = firstNum(
+      input?.sentence_silence,
+      input?.sentenceSilence,
+      cfgT.sentence_silence,
+      cfgT.sentenceSilence,
+      preset.sentence_silence,
+    );
+    const sentenceSilence =
+      sentenceSilenceRaw === undefined ? undefined : validateRange("sentence_silence", sentenceSilenceRaw, 0, 5);
+    const volumeRaw = firstNum(input?.volume, cfgT.volume);
+    const volume = volumeRaw === undefined ? undefined : validateRange("volume", volumeRaw, 0.1, 3);
+    const speakerRaw = firstNum(input?.speaker, cfgT.speaker);
+    const speaker =
+      speakerRaw === undefined ? undefined : Math.round(validateRange("speaker", speakerRaw, 0, 100));
+    const espeakPitchRaw = firstNum(input?.espeak_pitch, input?.espeakPitch, cfgT.espeak_pitch, cfgT.espeakPitch);
+    const espeakPitch =
+      espeakPitchRaw === undefined ? undefined : Math.round(validateRange("espeak_pitch", espeakPitchRaw, 0, 99));
+    const espeakRangeRaw = firstNum(input?.espeak_range, input?.espeakRange, cfgT.espeak_range, cfgT.espeakRange);
+    const espeakRange =
+      espeakRangeRaw === undefined ? undefined : Math.round(validateRange("espeak_range", espeakRangeRaw, 0, 99));
+    const ssml =
+      input?.ssml !== undefined ? Boolean(input.ssml) : cfgT.ssml === true || /^<speak[\s>]/i.test(text);
+
+    const engineRaw = firstStr(input?.engine, cfgT.engine, env.TG_AGENT_TTS_ENGINE) ?? "auto";
+    const engineOpt = engineRaw.toLowerCase().replace(/_/g, "-").replace(/^espeakng$/, "espeak-ng");
+    if (!["auto", "piper", "espeak-ng", "espeak"].includes(engineOpt)) {
+      throw new Error('engine must be "auto", "piper", "espeak-ng" or "espeak"');
+    }
+
+    const voiceInput = firstStr(input?.voice);
+    const voiceCfg = firstStr(cfgT.voice, env.TG_AGENT_TTS_VOICE, env.TG_AGENT_PIPER_VOICE);
+    const piperModelsDirRaw = firstStr(input?.modelsDir, cfgT.modelsDir, env.TG_AGENT_PIPER_MODELS_DIR);
+    const modelsDir = piperModelsDirRaw ? resolvePath(piperModelsDirRaw) : undefined;
+    const explicitModelRaw = firstStr(cfgT.piperModel, env.TG_AGENT_PIPER_MODEL);
+    const piperModelExplicit = explicitModelRaw ? resolvePath(explicitModelRaw) : undefined;
+
+    const resolvePiperModel = (voiceReq: string | undefined): { model?: string; error?: string } => {
+      const tryOnnx = (p: string): string | undefined => {
+        if (existsSync(p) && !p.endsWith(".json")) return p;
+        if (existsSync(`${p}.onnx`)) return `${p}.onnx`;
+        return undefined;
+      };
+      if (voiceReq && (voiceReq.includes("/") || voiceReq.includes("\\") || voiceReq.startsWith("~") || /\.onnx$/i.test(voiceReq))) {
+        const p = resolvePath(voiceReq);
+        if (existsSync(p)) return { model: p };
+        return { error: `модель голоса "${voiceReq}" не найдена: ${p}` };
+      }
+      let files: string[] = [];
+      if (modelsDir && existsSync(modelsDir)) {
+        files = readdirSync(modelsDir)
+          .filter((f) => f.toLowerCase().endsWith(".onnx"))
+          .sort();
+      }
+      const prettyNames = files.map((f) =>
+        f.replace(/^ru_RU-/i, "").replace(/-medium\.onnx$/i, "").replace(/\.onnx$/i, ""),
+      );
+      if (voiceReq) {
+        if (files.length > 0) {
+          const q = voiceReq.toLowerCase();
+          const cleanQ = q.replace(/^ru_ru-/i, "").replace(/-medium(\.onnx)?$/i, "");
+          const hit =
+            files.find((f) => f.toLowerCase() === `${q}.onnx` || f.toLowerCase() === q) ??
+            files.find((f) => f.toLowerCase().includes(cleanQ));
+          if (hit) return { model: join(modelsDir!, hit) };
+          return { error: `голос "${voiceReq}" не найден в ${modelsDir}. Доступны: ${prettyNames.join(", ")}` };
+        }
+        if (piperModelExplicit && existsSync(piperModelExplicit)) return { model: piperModelExplicit };
+        return { error: `модель для голоса "${voiceReq}" не найдена (задайте modelsDir или piperModel)` };
+      }
+      if (piperModelExplicit) {
+        const found = tryOnnx(piperModelExplicit);
+        if (found) return { model: found };
+        return { error: `piper model not found: ${piperModelExplicit}` };
+      }
+      if (files.length > 0) {
+        const preferred = files.find((f) => /irina/i.test(f)) ?? files[0];
+        return { model: join(modelsDir!, preferred) };
+      }
+      return {
+        error:
+          "модель piper не задана (options.tts.piperModel/modelsDir или TG_AGENT_PIPER_MODEL / TG_AGENT_PIPER_MODELS_DIR)",
+      };
+    };
+
+    const piperBin = resolveBin(firstStr(cfgT.piperBin, env.TG_AGENT_PIPER_BIN)) ?? "piper";
+    const configuredEspeak = resolveBin(firstStr(cfgT.espeakBin, env.TG_AGENT_ESPEAK_BIN));
+    const override = resolveBin(env.TG_AGENT_TTS_BIN);
+    type Candidate = { kind: "piper" | "espeak"; bin: string; model?: string };
+    const candidates: Candidate[] = [];
+    const configErrors: string[] = [];
+    const addPiper = () => {
+      const voiceReq = voiceInput ?? voiceCfg;
+      const resolved = resolvePiperModel(voiceReq);
+      if (resolved.model) candidates.push({ kind: "piper", bin: piperBin, model: resolved.model });
+      else configErrors.push(`piper: ${resolved.error}`);
+    };
+    const addEspeak = (only?: string) => {
+      const list: string[] = [];
+      if (configuredEspeak) list.push(configuredEspeak);
+      if (only) list.push(only);
+      else {
+        if (engineOpt === "espeak" || engineOpt === "auto") list.push("espeak");
+        if (engineOpt === "espeak-ng" || engineOpt === "auto") list.push("espeak-ng");
+      }
+      if (engineOpt === "espeak-ng") list.push("espeak-ng");
+      if (engineOpt === "espeak") list.push("espeak");
+      for (const bin of list) {
+        if (bin && !candidates.some((c) => c.kind === "espeak" && c.bin === bin)) {
+          candidates.push({ kind: "espeak", bin });
+        }
+      }
+    };
+
+    if (override) {
+      const looksPiper =
+        /piper/i.test(basename(override)) ||
+        engineOpt === "piper" ||
+        (!!piperModelExplicit && engineOpt !== "espeak" && engineOpt !== "espeak-ng" && !/espeak/i.test(override));
+      if (looksPiper) {
+        const resolved = resolvePiperModel(voiceInput ?? voiceCfg);
+        if (resolved.model) candidates.push({ kind: "piper", bin: override, model: resolved.model });
+        else configErrors.push(`piper: ${resolved.error}`);
+      } else {
+        candidates.push({ kind: "espeak", bin: override });
+      }
+    } else if (engineOpt === "piper") {
+      addPiper();
+    } else if (engineOpt === "espeak-ng" || engineOpt === "espeak") {
+      addEspeak(undefined);
+    } else {
+      addPiper();
+      addEspeak(undefined);
+    }
+
     const dir = join(this.cfg.mediaDir, "tts");
     mkdirSync(dir, { recursive: true });
     const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -2940,45 +3167,47 @@ export class TgAgent {
     const oggPath = join(dir, `tts_${stamp}.ogg`);
     writeFileSync(txtPath, text, "utf8");
 
-    const override = process.env.TG_AGENT_TTS_BIN?.trim();
-    const piperModel = process.env.TG_AGENT_PIPER_MODEL?.trim();
-    const candidates: Array<{ kind: "espeak" | "piper"; bin: string; model?: string }> = [];
-    if (override) {
-      candidates.push({
-        kind: /piper/i.test(override) || piperModel ? "piper" : "espeak",
-        bin: override,
-        model: piperModel,
-      });
-    } else {
-      if (piperModel) candidates.push({ kind: "piper", bin: process.env.TG_AGENT_PIPER_BIN?.trim() || "piper", model: piperModel });
-      candidates.push({ kind: "espeak", bin: "espeak-ng" }, { kind: "espeak", bin: "espeak" });
-    }
-    let synthError = "";
-    let synthesized = false;
+    const synthErrors = [...configErrors];
+    let synthesizedBy: Candidate | undefined;
+    const espeakVoice = firstStr(voiceInput, env.TG_AGENT_ESPEAK_VOICE) ?? "ru";
+    const espeakSpeed = Math.round(Math.min(450, Math.max(80, (175 * rate) / baseLengthScale)));
     for (const cand of candidates) {
+      try {
+        if (existsSync(wavPath)) unlinkSync(wavPath);
+      } catch {
+        // ignore
+      }
       let r: Awaited<ReturnType<TgAgent["spawnCapture"]>>;
       if (cand.kind === "piper") {
-        if (!cand.model) {
-          synthError = `${cand.bin}: не задан TG_AGENT_PIPER_MODEL`;
-          continue;
-        }
-        r = await this.spawnCapture(cand.bin, ["--model", cand.model, "--output_file", wavPath], text);
+        const args = ["--model", cand.model!, "--output_file", wavPath];
+        if (speaker !== undefined) args.push("--speaker", String(speaker));
+        if (lengthScaleRaw !== undefined || rate !== 1) args.push("--length_scale", effectiveLengthScale.toFixed(4));
+        if (noiseScale !== undefined) args.push("--noise_scale", String(noiseScale));
+        if (noiseW !== undefined) args.push("--noise_w", String(noiseW));
+        if (sentenceSilence !== undefined) args.push("--sentence_silence", String(sentenceSilence));
+        if (volume !== undefined) args.push("--volume", String(volume));
+        r = await this.spawnCapture(cand.bin, args, text, 60_000);
       } else {
-        r = await this.spawnCapture(cand.bin, ["-f", txtPath, "-w", wavPath]);
+        const args = ["-v", espeakVoice, "-f", txtPath, "-w", wavPath, "-s", String(espeakSpeed)];
+        if (espeakPitch !== undefined) args.push("-p", String(espeakPitch));
+        if (espeakRange !== undefined) args.push("-P", String(espeakRange));
+        if (volume !== undefined) args.push("-a", String(Math.round(Math.min(200, Math.max(0, volume * 100)))));
+        if (ssml) args.push("-m");
+        r = await this.spawnCapture(cand.bin, args);
       }
       const enoent = r.error && (r.error as any).code === "ENOENT";
       if (enoent) {
-        synthError = `${cand.bin}: not found`;
+        synthErrors.push(`${cand.bin}: not found`);
         continue;
       }
       if (r.error || r.code !== 0 || !existsSync(wavPath) || statSync(wavPath).size === 0) {
-        synthError = `${cand.bin}: ${r.error?.message ?? (r.stderr.trim() || `exit ${r.code}`)}`;
+        synthErrors.push(`${cand.bin}: ${r.error?.message ?? (r.stderr.trim() || `exit ${r.code}`)}`);
         continue;
       }
-      synthesized = true;
+      synthesizedBy = cand;
       break;
     }
-    if (!synthesized) {
+    if (!synthesizedBy) {
       for (const p of [txtPath, wavPath]) {
         try {
           if (existsSync(p)) unlinkSync(p);
@@ -2987,28 +3216,51 @@ export class TgAgent {
         }
       }
       throw new Error(
-        `Локальный TTS недоступен (espeak-ng/espeak/piper): ${synthError || "бинарник не найден"}. ` +
-          "Установите espeak-ng (или piper + модель) либо задайте TG_AGENT_TTS_BIN / TG_AGENT_PIPER_MODEL; " +
+        `Локальный TTS недоступен (piper/espeak-ng/espeak): ${synthErrors.join("; ") || "бинарник не найден"}. ` +
+          "Установите espeak-ng (или piper + модель) либо задайте options.tts / TG_AGENT_TTS_BIN / TG_AGENT_PIPER_*; " +
           "см. README, раздел TTS.",
       );
     }
-    const ff = await this.spawnCapture("ffmpeg", [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-y",
-      "-i",
-      wavPath,
-      "-c:a",
-      "libopus",
-      "-b:a",
-      "32k",
-      "-ar",
-      "48000",
-      "-ac",
-      "1",
-      oggPath,
-    ]);
+
+    const pitchFactor = 2 ** (pitch / 12);
+    const buildFilters = (useRubberband: boolean): string => {
+      const f: string[] = [];
+      if (Math.abs(pitch) > 1e-9) {
+        if (useRubberband) f.push(`rubberband=pitch=${pitchFactor.toFixed(6)}:formant=${formant}`);
+        else {
+          f.push(
+            `aresample=44100,asetrate=${(44100 * pitchFactor).toFixed(3)},aresample=44100,atempo=${(1 / pitchFactor).toFixed(6)}`,
+          );
+        }
+      }
+      if (Math.abs(resonance) > 1e-9) f.push(`equalizer=f=300:t=q:w=1.2:g=${resonance}`);
+      return f.join(",");
+    };
+    const runFfmpeg = (chain: string) =>
+      this.spawnCapture("ffmpeg", [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        wavPath,
+        ...(chain ? ["-af", chain] : []),
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "32k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        oggPath,
+      ]);
+    let chain = buildFilters(true);
+    let ff = await runFfmpeg(chain);
+    if ((ff.error || ff.code !== 0) && chain.includes("rubberband=")) {
+      chain = buildFilters(false);
+      ff = await runFfmpeg(chain);
+    }
     for (const p of [txtPath, wavPath]) {
       try {
         if (existsSync(p)) unlinkSync(p);
@@ -3025,6 +3277,7 @@ export class TgAgent {
       const detail = ff.error?.message ?? (ff.stderr.trim() || `ffmpeg exit ${ff.code}`);
       throw new Error(`TTS: не удалось конвертировать голос в ogg/opus через ffmpeg: ${detail}`);
     }
+
     try {
       const bytes = readFileSync(oggPath);
       const sentRes = await this.withChatMigration(target.chatId, (id) =>
@@ -3043,7 +3296,33 @@ export class TgAgent {
         turn.explicit = true;
         turn.sent.push({ chatId: target.chatId, text: `[voice] ${text.slice(0, 80)}` });
       }
-      return `Голосовое отправлено: ${target.alias} (chat_id ${target.chatId}) message_id=${sent.message_id} (${basename(oggPath)}, ${bytes.length} Б).`;
+      const usedVoice =
+        synthesizedBy.kind === "piper"
+          ? basename(synthesizedBy.model!).replace(/\.onnx$/i, "")
+          : espeakVoice;
+      const knobs: string[] = [];
+      if (characterName) knobs.push(`character=${characterName}`);
+      if (rate !== 1) knobs.push(`rate=${rate}`);
+      if (pitch !== 0) knobs.push(`pitch=${pitch}st`);
+      if (formant !== "preserved") knobs.push(`formant=${formant}`);
+      if (resonance !== 0) knobs.push(`resonance=${resonance}`);
+      if (synthesizedBy.kind === "piper") {
+        if (lengthScaleRaw !== undefined || rate !== 1) knobs.push(`length_scale=${effectiveLengthScale.toFixed(3)}`);
+        if (noiseScale !== undefined) knobs.push(`noise_scale=${noiseScale}`);
+        if (noiseW !== undefined) knobs.push(`noise_w=${noiseW}`);
+        if (sentenceSilence !== undefined) knobs.push(`sentence_silence=${sentenceSilence}`);
+        if (speaker !== undefined) knobs.push(`speaker=${speaker}`);
+      } else {
+        knobs.push(`espeak_speed=${espeakSpeed}`);
+        if (espeakPitch !== undefined) knobs.push(`espeak_pitch=${espeakPitch}`);
+        if (espeakRange !== undefined) knobs.push(`espeak_range=${espeakRange}`);
+        if (ssml) knobs.push("ssml");
+      }
+      return (
+        `Голосовое отправлено: ${target.alias} (chat_id ${target.chatId}) message_id=${sent.message_id} ` +
+        `(${basename(oggPath)}, ${bytes.length} Б). Движок: ${synthesizedBy.kind}:${usedVoice}` +
+        `${knobs.length ? ` (${knobs.join(", ")})` : ""}.`
+      );
     } catch (e) {
       throw new Error(
         `Не удалось отправить голосовое в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}`,

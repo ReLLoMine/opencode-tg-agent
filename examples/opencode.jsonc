@@ -13,7 +13,14 @@
         "messageDebounceMs": 1500,
         "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
         "passReactionEmoji": "✍",
-        "passReactionTtlMs": 5000
+        "passReactionTtlMs": 5000,
+        "tts": {
+          "engine": "auto",
+          "piperBin": ".tools/tts/venv/bin/piper",
+          "modelsDir": ".tools/tts/models",
+          "espeakBin": ".tools/tts/bin/espeak-ng",
+          "voice": "irina"
+        }
         // Prompt customization (optional; defaults match standard behavior):
         // "prompt": {
         //   "note": "Это не к тебе — вызови telegram_pass().",
