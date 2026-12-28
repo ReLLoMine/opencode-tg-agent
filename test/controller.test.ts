@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
@@ -1719,6 +1719,72 @@ test("telegram_sticker_preview builds labeled atlas first; separate paths only w
     assert.ok(sep.split("\\n")[0].startsWith("Атлас: "));
     assert.ok(sep.includes("01_u1.webp"));
     assert.ok(sep.includes("02_u2.webm"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_status reports session, chats, lease/poller, offset, turns/queue, archive/media and options", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "ses_status_1";
+    h.agent.offset = 42;
+    h.agent.botId = 777;
+    h.agent.botUsername = "mybot";
+    h.agent.leaseHeld = true;
+    h.agent.pollerBeatAt = Date.now() - 2500;
+    await h.ctx.storage.set("tg.lease", { owner: h.agent.ownerId, at: Date.now() - 1000 });
+    h.agent.turns.set("ses_status_1", {
+      sessionID: "ses_status_1",
+      origin: { chatId: -100, alias: "work", userId: 7, messageId: 400 },
+      explicit: true,
+      passed: false,
+      startedAt: Date.now() - 5000,
+      sent: [],
+      reactionMessages: [],
+    });
+    h.agent.queues.set("ses_status_1", [
+      { origin: { chatId: 200, alias: "me", userId: 7, messageId: 401 }, text: "queued" },
+    ]);
+    h.agent.pending = {
+      "301": { chatId: 301, kind: "group", title: "New", code: "1234", requestedAt: 1, cards: [] },
+    };
+    h.archive.append({ chatId: -100, messageId: 400, ts: 1, direction: "in", text: "hi" });
+    mkdirSync(h.cfg.mediaDir, { recursive: true });
+    writeFileSync(join(h.cfg.mediaDir, "f.bin"), Buffer.alloc(2048));
+    const res = await h.agent.toolStatus();
+    assert.match(res, /📊 Telegram agent — состояние \(v0\.1\.0\)/);
+    assert.match(res, /Сессия: ses_status_1/);
+    assert.match(res, /Бот: @mybot \(id 777\)/);
+    assert.match(res, /Чаты: одобрено 2 \(me, work\); заявок: 1/);
+    assert.match(res, /Lease: этот инстанс .*активна.*\/ held=да/);
+    assert.match(res, /Poller: жив, beat \d+s назад; offset=42/);
+    assert.match(res, /Активные ходы: 1/);
+    assert.match(res, /• ses_status_1: work\/msg 400 — \d+s, explicit, sent=0/);
+    assert.match(res, /Очередь: 1 \(сессий: 1\)/);
+    assert.match(res, /• ses_status_1: 1 — me\/msg 401/);
+    assert.match(res, /Архив: \d+(\.\d+)? (Б|КБ), записей 1 — /);
+    assert.match(res, /Медиа: 2\.0 КБ, файлов 1 — /);
+    assert.match(res, /Опции: agent=—, pollTimeoutSec=1, groupPolicy=all/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_status survives getMe failure and stale/foreign lease", async () => {
+  const h = makeHarness();
+  try {
+    h.api.getMe = async () => {
+      throw new Error("telegram down");
+    };
+    await h.ctx.storage.set("tg.lease", { owner: "another-owner-xyz", at: Date.now() - 200_000 });
+    h.agent.leaseHeld = false;
+    const res = await h.agent.toolStatus();
+    assert.match(res, /Бот: нет данных; getMe: ошибка — telegram down/);
+    assert.match(res, /Lease: another- \(owner another-, age \d+s, ttl осталось 0s, протухла\) \/ held=нет/);
+    assert.match(res, /Poller: не активен; offset=0/);
+    assert.match(res, /Активные ходы: 0/);
+    assert.match(res, /Очередь: 0/);
   } finally {
     h.cleanup();
   }

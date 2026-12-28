@@ -41,6 +41,9 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
     `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
     `<project>/.tg-agent/archive.jsonl`);
+  - `telegram_status()` — диагностика: текущая сессия, одобренные чаты, lease/poller
+    (owner, возраст, TTL, heartbeat), offset, активные ходы и очередь, размер архива и
+    медиа-каталога, бот (`getMe`) и ключевые опции;
   - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
     `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
     (✍ при `pass`, 😢 при ошибке).

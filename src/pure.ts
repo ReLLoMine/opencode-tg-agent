@@ -75,6 +75,8 @@ export function formatPendingMd(
   return lines.join("\n");
 }
 
+export const PLUGIN_VERSION = "0.1.0";
+
 /** Bot command menu registered in Telegram via setMyCommands. */
 export const BOT_COMMANDS = [
   { command: "start", description: "Запустить бота" },

@@ -55,6 +55,17 @@ export class MessageArchive {
     }
   }
 
+  /** Size/line stats for diagnostics. */
+  stats(): { path: string; bytes: number; entries: number } {
+    const bytes = existsSync(this.file) ? statSync(this.file).size : 0;
+    const entries = existsSync(this.file)
+      ? readFileSync(this.file, "utf8")
+          .split("\n")
+          .filter((l) => l.trim().length > 0).length
+      : 0;
+    return { path: this.file, bytes, entries };
+  }
+
   /** Drop entries older than retentionDays and the oldest entries until the file fits maxBytes. */
   prune(now = Date.now()): void {
     if (this.pruning) return;

@@ -30,6 +30,17 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "status",
+        description:
+          "Show runtime diagnostics of the Telegram agent: current session id, approved chats, lease/poller health " +
+          "(owner, age, ttl, heartbeat), update offset, active turns and queued messages, archive/media sizes, " +
+          "bot username/id (getMe) and key options. Use when something looks stuck or to verify registration.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "telegram", codemode: true },
+        execute: async () => ({ content: await agent.toolStatus() }),
+      });
+
+      editor.add({
         name: "chats",
         description:
           "List approved Telegram chats that the agent can read and send to (alias, chat_id, kind, title).",

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
@@ -9,6 +9,7 @@ import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
 import {
   BOT_COMMANDS,
   HELP_TEXT_MD,
+  PLUGIN_VERSION,
   approvePending,
   buildPromptText,
   formatChatsMd,
@@ -68,6 +69,41 @@ const DOWNLOADABLE_MEDIA = new Set(["photo", "document", "video", "video_note", 
 const STICKER_CACHE_TTL_MS = 3_600_000;
 const STICKER_EXT_RE = /\.(webp|tgs|webm)$/i;
 
+function dirStats(dir: string): { bytes: number; files: number } {
+  let bytes = 0;
+  let files = 0;
+  const walk = (d: string): void => {
+    let entries: Array<{ name: string; isFile(): boolean; isDirectory(): boolean }>;
+    try {
+      entries = readdirSync(d, { withFileTypes: true }) as any;
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = join(d, e.name);
+      try {
+        if (e.isDirectory()) walk(full);
+        else if (e.isFile()) {
+          files++;
+          bytes += statSync(full).size;
+        }
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+  };
+  walk(dir);
+  return { bytes, files };
+}
+
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 Б";
+  if (n < 1024) return `${n} Б`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} КБ`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1048576).toFixed(1)} МБ`;
+  return `${(n / 1073741824).toFixed(2)} ГБ`;
+}
+
 function emojiBase(e: string): string {
   return e.replace(/\uFE0F/g, "").trim();
 }
@@ -110,6 +146,7 @@ export class TgAgent {
   private botId?: number;
   private botUsername?: string;
   private leaseHeld = false;
+  private pollerBeatAt = 0;
   private startedAt = Date.now();
   private turns = new Map<string, Turn>();
   private queues = new Map<string, QueueItem[]>();
@@ -423,6 +460,7 @@ export class TgAgent {
     if (!cur || cur.owner === this.ownerId || now - (cur.at ?? 0) > LEASE_TTL_MS) {
       await kv.set(this.kk(K_LEASE), { owner: this.ownerId, at: now }).catch(() => undefined);
       this.leaseHeld = true;
+      this.pollerBeatAt = now;
       return true;
     }
     this.leaseHeld = false;
@@ -1722,6 +1760,74 @@ export class TgAgent {
   }
 
   // ------------------------------------------------------------- agent tools
+
+  /** Runtime diagnostics for the pilot agent (session, lease/poller, queues, archive/media sizes, bot info). */
+  async toolStatus(): Promise<string> {
+    await this.refreshState();
+    const now = Date.now();
+    const lease = (await this.ctx.storage.get(this.kk(K_LEASE)).catch(() => undefined)) as
+      | { owner?: string; at?: number }
+      | undefined;
+    const leaseAgeMs = lease?.at ? Math.max(0, now - lease.at) : undefined;
+    const leaseAge = leaseAgeMs !== undefined ? Math.floor(leaseAgeMs / 1000) : undefined;
+    const leaseFresh = leaseAgeMs !== undefined && leaseAgeMs <= LEASE_TTL_MS;
+    const owner = lease?.owner;
+    const ownerOurs = !!owner && owner === this.ownerId;
+    const ttlLeft = leaseAgeMs !== undefined ? Math.max(0, Math.ceil((LEASE_TTL_MS - leaseAgeMs) / 1000)) : 0;
+    const pollerAlive = !this.stopped && leaseFresh && ownerOurs;
+    const beatAge = this.pollerBeatAt > 0 ? Math.max(0, Math.round((now - this.pollerBeatAt) / 1000)) : undefined;
+
+    let botLine: string;
+    try {
+      const me = await this.api.getMe(this.aborter.signal);
+      this.botId = me.id;
+      this.botUsername = me.username;
+      botLine = `@${me.username ?? "—"} (id ${me.id})`;
+    } catch (e) {
+      const cached = this.botUsername || this.botId ? `кэш: @${this.botUsername ?? "—"} (id ${this.botId ?? "—"})` : "нет данных";
+      botLine = `${cached}; getMe: ошибка — ${describeError(e)}`;
+    }
+
+    const chats = this.approvedChats();
+    const lines: string[] = [
+      `📊 Telegram agent — состояние (v${PLUGIN_VERSION})`,
+      `Сессия: ${this.sessionID ?? "—"}`,
+      `Бот: ${botLine}`,
+      `Чаты: одобрено ${chats.length}${chats.length ? ` (${chats.map((c) => c.alias).sort().join(", ")})` : ""}; заявок: ${Object.keys(this.pending).length}`,
+      `Lease: ${lease ? `${ownerOurs ? "этот инстанс" : String(owner).slice(0, 8)} (owner ${String(owner).slice(0, 8)}, age ${leaseAge}s, ttl осталось ${ttlLeft}s, ${leaseFresh ? "активна" : "протухла"})` : "нет"} / held=${this.leaseHeld ? "да" : "нет"}`,
+      `Poller: ${pollerAlive ? "жив" : this.stopped ? "остановлен" : leaseFresh ? "не наш инстанс" : "не активен"}${beatAge !== undefined ? `, beat ${beatAge}s назад` : ""}; offset=${this.offset}`,
+    ];
+
+    const turns = [...this.turns.entries()];
+    lines.push(`Активные ходы: ${turns.length}`);
+    for (const [sid, t] of turns) {
+      const o = t.origin;
+      const flags = [t.passed ? "pass" : t.explicit ? "explicit" : "ожидание", `sent=${t.sent.length}`].join(", ");
+      lines.push(
+        `• ${sid}: ${o.alias}/msg ${o.messageId}${o.threadId ? `/thread ${o.threadId}` : ""} — ${Math.round((now - t.startedAt) / 1000)}s, ${flags}`,
+      );
+    }
+    const queues = [...this.queues.entries()].filter(([, q]) => q.length > 0);
+    const queueTotal = queues.reduce((n, [, q]) => n + q.length, 0);
+    lines.push(`Очередь: ${queueTotal}${queues.length ? ` (сессий: ${queues.length})` : ""}`);
+    for (const [sid, q] of queues) {
+      const items = q.map((it) => `${it.origin.alias}/msg ${it.origin.messageId}`);
+      lines.push(`• ${sid}: ${q.length} — ${items.join(", ")}`);
+    }
+
+    const ar = this.archive.stats();
+    const media = dirStats(this.cfg.mediaDir);
+    lines.push(`Архив: ${fmtBytes(ar.bytes)}, записей ${ar.entries} — ${ar.path}`);
+    lines.push(`Медиа: ${fmtBytes(media.bytes)}, файлов ${media.files} — ${this.cfg.mediaDir}`);
+    lines.push(
+      `Опции: agent=${this.cfg.agent ?? "—"}, pollTimeoutSec=${this.cfg.pollTimeoutSec}, groupPolicy=${this.cfg.groupPolicy}, ` +
+        `namespace=${this.cfg.namespace || "—"}, passReaction=${this.cfg.passReactionEmoji} (${this.cfg.passReactionTtlMs}ms), ` +
+        `keepAlive=${Math.round(this.cfg.keepAliveMs / 60_000)}мин, archiveMax=${this.cfg.archiveMaxBytes || "off"}, ` +
+        `retentionDays=${this.cfg.archiveRetentionDays || "off"}, typing=${this.cfg.typingIntervalMs}ms, ` +
+        `ownerChatId=${this.cfg.ownerChatId ?? "—"}, sessionTitle=${JSON.stringify(this.cfg.sessionTitle)}`,
+    );
+    return lines.join("\n");
+  }
 
   async toolChats(): Promise<string> {
     await this.refreshState();
