@@ -90,7 +90,12 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   `telegram_history` / `telegram_search`.
 - **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
   409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
-  idle-эвикшена location).
+  idle-эвикшена location). При `stop()`/горячей перезагрузке (watcher) best-effort (таймаут
+  2 с) снимаются статус-реакции (`👀`/`⏳`/`👍`/`😢`) с активных и поставленных в очередь
+  сообщений и удаляются неподтверждённые permission/form-карточки (их привязки живут в
+  памяти и после reload теряются); активный ход и очередь при этом не восстанавливаются
+  (запрос уже в OpenCode-сессии, ответ можно увидеть в TUI), pending-permission остаётся
+  в TUI, access-заявки переживают reload (хранятся в KV).
 
 ## Установка
 

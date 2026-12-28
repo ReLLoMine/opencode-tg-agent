@@ -268,7 +268,43 @@ test("stop() cancels pending reaction timers", async () => {
     assert.equal(h.agent.reactionTimers.size, 0);
     await new Promise((r) => setTimeout(r, 60));
     const forMsg = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 63).map((r) => r.emoji);
-    assert.deepEqual(forMsg, ["👀", "👍"]); // timer never fired
+    // stop() clears the still-visible 👍 immediately and cancels the timer (no repeat after wait)
+    assert.deepEqual(forMsg, ["👀", "👍", ""]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("stop() clears active/queued status reactions and removes permission/form cards", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 201, "активная задача"));
+    await h.agent.handleMessage(h.msg(200, 202, "в очереди")); // other chat -> queued with ⏳
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-stop", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: { form: { id: "form-stop", sessionID: "s1", title: "Вопрос", fields: [{ key: "a", required: true }] } },
+    });
+    assert.equal(h.agent.turns.size, 1);
+    assert.equal(h.agent.queues.size, 1);
+    assert.equal(h.agent.permissionCards.size, 1);
+    assert.equal(h.agent.forms.size, 1);
+
+    await h.agent.stop();
+
+    const react = (chatId: number, messageId: number) =>
+      h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
+    assert.deepEqual(react(-100, 201), ["👀", ""]); // active turn reaction cleared
+    assert.deepEqual(react(200, 202), ["⏳", ""]); // queued hourglass cleared
+    // permission + form cards deleted from owner chat
+    assert.ok(h.deleted.filter((d) => d.chatId === 200).length >= 2, "both cards should be deleted on stop");
+    assert.equal(h.agent.turns.size, 0);
+    assert.equal(h.agent.queues.size, 0);
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.forms.size, 0);
   } finally {
     h.cleanup();
   }

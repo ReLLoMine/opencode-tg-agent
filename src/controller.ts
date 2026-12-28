@@ -179,8 +179,15 @@ export class TgAgent {
     this.reactionTimers.clear();
     for (const t of this.permissionTimers.values()) clearTimeout(t);
     this.permissionTimers.clear();
-    for (const turn of this.turns.values()) this.stopTyping(turn);
+    // Best-effort cleanup before hot reload: clear in-flight/queued status reactions and remove
+    // system cards that cannot survive a reload (their in-memory routing maps are lost).
+    await this.cleanupOnStop();
     this.turns.clear();
+    this.queues.clear();
+    this.permissionCards.clear();
+    this.permByRequest.clear();
+    this.forms.clear();
+    this.currentReaction.clear();
     // Release the poller lease immediately so a reloaded instance takes over without waiting for TTL.
     if (this.leaseHeld) {
       this.leaseHeld = false;
@@ -189,6 +196,55 @@ export class TgAgent {
         await this.ctx.storage.set(this.kk(K_LEASE), { owner: this.ownerId, at: 0 }).catch(() => undefined);
       }
     }
+  }
+
+  private async cleanupOnStop(): Promise<void> {
+    const jobs: Array<Promise<unknown>> = [];
+    const seenReactions = new Set<string>();
+    const seenCards = new Set<string>();
+    const clearReaction = (chatId: number, messageId: number) => {
+      const key = `${chatId}:${messageId}`;
+      if (seenReactions.has(key)) return;
+      seenReactions.add(key);
+      jobs.push(this.api.setReaction(chatId, messageId, "").catch(() => undefined));
+    };
+    const deleteCard = (chatId: number, messageId: number) => {
+      const key = `${chatId}:${messageId}`;
+      if (seenCards.has(key)) return;
+      seenCards.add(key);
+      jobs.push(this.api.deleteMessage(chatId, messageId).catch(() => undefined));
+    };
+    for (const [key, emoji] of this.currentReaction) {
+      if (!emoji) continue;
+      const [cid, mid] = key.split(":");
+      const chatId = Number(cid);
+      const messageId = Number(mid);
+      if (Number.isFinite(chatId) && Number.isFinite(messageId)) clearReaction(chatId, messageId);
+    }
+    for (const turn of this.turns.values()) {
+      this.stopTyping(turn);
+      for (const r of turn.reactionMessages) clearReaction(r.chatId, r.messageId);
+    }
+    for (const queue of this.queues.values()) {
+      for (const item of queue) clearReaction(item.origin.chatId, item.origin.messageId);
+    }
+    for (const card of this.permissionCards.values()) {
+      if (card.settled) continue;
+      for (const c of card.cards) deleteCard(c.chatId, c.messageId);
+    }
+    for (const form of this.forms.values()) {
+      for (const c of form.cards) deleteCard(c.chatId, c.messageId);
+    }
+    if (jobs.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(jobs),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 2000);
+        timer.unref?.();
+      }),
+    ]).catch(() => undefined);
+    if (timer) clearTimeout(timer);
   }
 
   /** Re-read shared KV state (several location instances may share one plugin storage). */
