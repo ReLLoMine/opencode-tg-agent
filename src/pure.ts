@@ -670,7 +670,23 @@ export function pickAccessTitle(msg: InboundMessage): string | undefined {
   return undefined;
 }
 
-export function buildPromptText(origin: Origin, text: string): string {
+export interface PromptOptions {
+  /** Custom note text for addressed=false; null/"" disables the note (undefined = built-in default). */
+  note?: string | null;
+  /** Replacement for the [reply via telegram_send...] line; null/"" disables it (undefined = default). */
+  replyHint?: string | null;
+  /** Extra block appended at the end of every prompt (raw text; {extra} placeholder is available). */
+  extra?: string;
+  /** Optional full prompt template with placeholders ({header}, {replyLine}, {text}, {replyHint}, {note}, {extra}, ...). */
+  template?: string;
+}
+
+export const DEFAULT_REPLY_HINT =
+  '[reply via telegram_send({"to":"origin","text":"..."}) — plain final text is NOT delivered to Telegram]';
+
+export const DEFAULT_PROMPT_TEMPLATE = "{header}\n{replyLine}{text}\n[/telegram]\n{replyHint}{note}{extraBlock}";
+
+export function buildPromptText(origin: Origin, text: string, prompt: PromptOptions = {}): string {
   const who = origin.userName ? `${origin.userName} (id=${origin.userId})` : `id=${origin.userId}`;
   const title = origin.title ? ` title="${origin.title}"` : "";
   const reply = origin.messageId ? ` msg_id=${origin.messageId}` : "";
@@ -681,20 +697,74 @@ export function buildPromptText(origin: Origin, text: string): string {
   const senderBot = origin.senderIsBot ? ` sender_is_bot="true"` : "";
   const eventAttr = origin.event ? ` event="${origin.event}"` : "";
   const fwd = origin.forwardFrom ? ` forwarded_from="${origin.forwardFrom.replace(/"/g, "'")}"` : "";
-  const note =
-    origin.addressed === false
-      ? `\n[note: сообщение в групповом чате не адресовано тебе явно (нет упоминания @${origin.botUsername ?? "бота"} и это не ответ на твоё сообщение). Если это обычный разговор людей не про тебя — вызови telegram_pass().]\n`
-      : "";
+  const header = `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${fwd}${reply}${thread}${addr}${why}${bot}]`;
   const replyLine = origin.reply
     ? `reply_to: msg_id=${origin.reply.messageId}${origin.reply.author ? ` от ${origin.reply.author.replace(/"/g, "'")}` : ""}: "${normalizeReplyQuote(origin.reply.text)}"\n`
     : "";
-  return (
-    `[telegram chat="${origin.alias}" chat_id=${origin.chatId}${title} sender="${who}"${senderBot}${eventAttr}${fwd}${reply}${thread}${addr}${why}${bot}]\n` +
-    replyLine +
-    `${text}\n` +
-    `[/telegram]\n` +
-    `[reply via telegram_send({"to":"origin","text":"..."}) — plain final text is NOT delivered to Telegram]${note}`
+
+  const isOff = (v: string | null | undefined) => v === null || (typeof v === "string" && v.trim() === "");
+  const defaultNoteInner =
+    `сообщение в групповом чате не адресовано тебе явно (нет упоминания @${origin.botUsername ?? "бота"} и это не ответ на твоё сообщение). ` +
+    "Если это обычный разговор людей не про тебя — вызови telegram_pass().";
+  const noteInner =
+    origin.addressed === false
+      ? prompt.note === undefined
+        ? defaultNoteInner
+        : isOff(prompt.note)
+          ? undefined
+          : String(prompt.note)
+      : undefined;
+  const noteBlock = noteInner !== undefined ? `\n[note: ${noteInner}]\n` : "";
+  const replyHint =
+    prompt.replyHint === undefined
+      ? DEFAULT_REPLY_HINT
+      : isOff(prompt.replyHint)
+        ? ""
+        : String(prompt.replyHint);
+  const extra = typeof prompt.extra === "string" && prompt.extra.trim() ? prompt.extra.trim() : "";
+  const extraBlock = extra ? `\n${extra}` : "";
+  const template =
+    typeof prompt.template === "string" && prompt.template.trim() ? prompt.template : DEFAULT_PROMPT_TEMPLATE;
+
+  const values: Record<string, string> = {
+    header,
+    replyLine,
+    text,
+    replyHint,
+    note: noteBlock,
+    noteBlock,
+    noteText: noteInner ?? "",
+    extra,
+    extraBlock,
+    chat: origin.alias,
+    alias: origin.alias,
+    chatId: String(origin.chatId),
+    title: origin.title ?? "",
+    sender: who,
+    who,
+    userName: origin.userName ?? "",
+    userId: String(origin.userId),
+    messageId: origin.messageId ? String(origin.messageId) : "",
+    msgId: origin.messageId ? String(origin.messageId) : "",
+    threadId: origin.threadId ? String(origin.threadId) : "",
+    addressed: origin.addressed === undefined ? "" : origin.addressed ? "yes" : "no",
+    reason: origin.addressedReason ?? "",
+    addressedReason: origin.addressedReason ?? "",
+    botUsername: origin.botUsername ?? "",
+    bot: origin.botUsername ?? "",
+    event: origin.event ?? "",
+    forwardedFrom: origin.forwardFrom ?? "",
+    replyText: origin.reply?.text ?? "",
+    replyAuthor: origin.reply?.author ?? "",
+    replyMessageId: origin.reply ? String(origin.reply.messageId) : "",
+  };
+  let out = template.replace(/\{([a-zA-Z][a-zA-Z0-9_]*)\}/g, (m, key: string) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? values[key] : m,
   );
+  if (template !== DEFAULT_PROMPT_TEMPLATE && extra && !/\{(?:extra|extraBlock)\}/.test(template)) {
+    out += `\n${extra}`;
+  }
+  return out;
 }
 
 /** Parse a date/time filter bound for archive tools (ISO string, YYYY-MM-DD, Unix seconds or ms). */

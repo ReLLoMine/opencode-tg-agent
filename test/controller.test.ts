@@ -28,6 +28,7 @@ function makeHarness() {
     passReactionTtlMs: 60_000,
     passReactionEmoji: "✍",
     reactions: { working: "🤔", queued: "🥱", error: "🤡" },
+    prompt: {},
     permissionCardTtlMs: 600_000,
     namespace: "",
     archiveMaxBytes: 0,
@@ -3133,6 +3134,27 @@ fs.writeFileSync(out, Buffer.concat([hd, data]));
     else process.env.TG_AGENT_TTS_BIN = oldBin;
     if (oldModel === undefined) delete process.env.TG_AGENT_PIPER_MODEL;
     else process.env.TG_AGENT_PIPER_MODEL = oldModel;
+    h.cleanup();
+  }
+});
+
+test("prompt config propagates from cfg to buildPromptText in controller", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.prompt = { extra: "ДОПОЛНИТЕЛЬНОЕ ПРАВИЛО", replyHint: "[CUSTOM REPLY HINT]" };
+    await h.agent.handleMessage(h.msg(-100, 1200, "привет"));
+    const txt = h.prompts[0].text;
+    assert.match(txt, /CUSTOM REPLY HINT/);
+    assert.match(txt, /ДОПОЛНИТЕЛЬНОЕ ПРАВИЛО/);
+    assert.ok(txt.endsWith("\nДОПОЛНИТЕЛЬНОЕ ПРАВИЛО"));
+    assert.ok(!txt.includes("plain final text is NOT delivered"));
+
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    h.agent.cfg.prompt = { template: "!!{chat}:{text}!!", note: null, replyHint: null };
+    await h.agent.handleMessage(h.msg(200, 1201, "второе"));
+    assert.equal(h.prompts[1].text, "!!me:второе!!");
+  } finally {
+    await h.agent.stop();
     h.cleanup();
   }
 });

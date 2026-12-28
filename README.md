@@ -290,6 +290,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `groupPolicy` | `all` | `all` — любое сообщение в группе будит агента (он сам решает по `addressed`); `addressed` — только mention/reply/команда |
 | `mediaGroupDelayMs` | 1200 | окно склейки альбома (media group) в один триггер |
 | `messageDebounceMs` | 1500 | окно дебаунса подряд идущих сообщений одного чата в один промпт (0 — выключить; команды/формы/media group не дебаунсятся) |
+| `prompt` | `{}` | настройки текста промпта: `note` (свой текст вместо стандартного `[note: ...]` при `addressed=false`; `null`/`""` — убрать), `replyHint` (замена строки `[reply via telegram_send...]`; `null`/`""` — убрать), `extra` (доп. блок в конец каждого промпта), `template` (полный шаблон с плейсхолдерами). Плоские алиасы: `promptNote`, `promptReplyHint`, `promptExtra`, `promptTemplate` (вложенный `prompt` приоритетнее) |
 | `reactions` | `{ working: "🤔", queued: "🥱", error: "🤡" }` | статус-реакции: `working` (в работе), `queued` (в очереди), `error` (ошибка); можно также `pass` (перекрывает `passReactionEmoji`). Все значения — из Bot API allowlist реакций, при невалидном эмодзи плагин не стартует с понятной ошибкой |
 | `passReactionEmoji` | `✍` | реакция на `telegram_pass` (допустимый reaction-эмодзи Bot API; альтернатива — `reactions.pass`) |
 | `passReactionTtlMs` | 5000 | через сколько мс снимать `passReactionEmoji` после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
@@ -299,6 +300,38 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `archiveMaxBytes` | 0 | макс. размер архива в байтах (0 — без лимита), старые записи вытесняются |
 | `archiveRetentionDays` | 0 | хранить архив N дней (0 — без ограничения) |
 | `typingIntervalMs` | 4000 | период обновления `typing…` на длинных ходах (мин. 1000) |
+
+## Настройка промпта
+
+По умолчанию текст промпта совпадает с прежним поведением:
+
+```
+[telegram chat="..." chat_id=... sender="..." ...]
+reply_to: ... (если есть)
+<текст сообщения>
+[/telegram]
+[reply via telegram_send({"to":"origin","text":"..."}) — plain final text is NOT delivered to Telegram]
+[note: ...]  (только при addressed=false)
+```
+
+Опции (в `options.prompt` или плоскими `promptNote` / `promptReplyHint` / `promptExtra` / `promptTemplate`):
+
+- `note` — текст внутри `[note: ...]` для `addressed=false`; `null` или `""` убирают note полностью; для `addressed=true` note не добавляется никогда.
+- `replyHint` — замена всей строки `[reply via telegram_send(...)]`; `null`/`""` убирают её.
+- `extra` — дополнительный блок в конец каждого промпта (например, доп. правила); в шаблоне доступен как `{extra}` (сырой текст) и `{extraBlock}` (с ведущим `\n` для дефолтного шаблона). Если в кастомном `template` нет ни `{extra}`, ни `{extraBlock}`, `extra` всё равно дописывается в конец через `\n`.
+- `template` — полный шаблон промпта. Дефолт: `"{header}\n{replyLine}{text}\n[/telegram]\n{replyHint}{note}{extraBlock}"`.
+  Плейсхолдеры: `{header}`, `{replyLine}`, `{text}`, `{replyHint}`, `{note}` (блок с окружающими `\n`), `{noteText}` (текст note), `{extra}`, `{extraBlock}`, `{chat}`/`{alias}`, `{chatId}`, `{title}`, `{sender}`/`{who}`, `{userName}`, `{userId}`, `{msgId}`/`{messageId}`, `{threadId}`, `{addressed}`, `{reason}`/`{addressedReason}`, `{botUsername}`/`{bot}`, `{event}`, `{forwardedFrom}`, `{replyText}`, `{replyAuthor}`, `{replyMessageId}`. Неизвестные плейсхолдеры остаются как есть (например `{unknown}`).
+
+Пример:
+
+```jsonc
+"prompt": {
+  "note": "Это не к тебе — просто вызови telegram_pass().",
+  "replyHint": "[ответь через telegram_send]",
+  "extra": "Пиши кратко и по делу.",
+  "template": "{header}\n{replyLine}{text}\n[/telegram]\n{replyHint}{note}{extraBlock}"
+}
+```
 
 ## Видео, голосовые и ссылки
 

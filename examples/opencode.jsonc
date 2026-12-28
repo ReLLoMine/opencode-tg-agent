@@ -14,6 +14,13 @@
         "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
         "passReactionEmoji": "✍",
         "passReactionTtlMs": 5000
+        // Prompt customization (optional; defaults match standard behavior):
+        // "prompt": {
+        //   "note": "Это не к тебе — вызови telegram_pass().",
+        //   "replyHint": "[ответь через telegram_send]",
+        //   "extra": "Пиши кратко и по делу.",
+        //   "template": "{header}\n{replyLine}{text}\n[/telegram]\n{replyHint}{note}{extraBlock}"
+        // }
       }
     }
   ]

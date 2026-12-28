@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { ALLOWED_REACTION_EMOJIS, canonicalAllowedReaction } from "./pure.ts";
+import { ALLOWED_REACTION_EMOJIS, canonicalAllowedReaction, type PromptOptions } from "./pure.ts";
 
 export interface AgentConfig {
   token: string;
@@ -27,6 +27,7 @@ export interface AgentConfig {
     queued: string;
     error: string;
   };
+  prompt: PromptOptions;
   permissionCardTtlMs: number;
   ownerChatId?: number;
   namespace: string;
@@ -120,6 +121,53 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     error: resolveReactionEmoji("reactions.error", reactOpts.error, DEFAULT_STATUS_REACTIONS.error),
   };
 
+  const rawPrompt = opts.prompt;
+  if (
+    rawPrompt !== undefined &&
+    (typeof rawPrompt !== "object" || rawPrompt === null || Array.isArray(rawPrompt))
+  ) {
+    throw new Error("tg-agent: options.prompt must be an object { note?, replyHint?, extra?, template? }");
+  }
+  const promptOpts = (rawPrompt ?? {}) as Record<string, unknown>;
+  const pickPrompt = (nestedKey: string, flatKey: string): unknown =>
+    promptOpts[nestedKey] !== undefined ? promptOpts[nestedKey] : opts[flatKey];
+  const parsePromptText = (
+    optionPath: string,
+    value: unknown,
+    allowNull: boolean,
+  ): string | null | undefined => {
+    if (value === undefined) return undefined;
+    if (value === null) {
+      if (allowNull) return null;
+      throw new Error(`tg-agent: ${optionPath} must be a string`);
+    }
+    if (typeof value !== "string") {
+      throw new Error(`tg-agent: ${optionPath} must be a string${allowNull ? " or null" : ""}`);
+    }
+    return value;
+  };
+  const promptNote = parsePromptText("prompt.note", pickPrompt("note", "promptNote"), true);
+  const promptReplyHint = parsePromptText("prompt.replyHint", pickPrompt("replyHint", "promptReplyHint"), true);
+  const rawPromptExtra = pickPrompt("extra", "promptExtra");
+  let promptExtra: string | undefined;
+  if (rawPromptExtra !== undefined && rawPromptExtra !== null) {
+    if (typeof rawPromptExtra !== "string") throw new Error("tg-agent: prompt.extra must be a string");
+    promptExtra = rawPromptExtra;
+  }
+  const rawPromptTemplate = pickPrompt("template", "promptTemplate");
+  let promptTemplate: string | undefined;
+  if (rawPromptTemplate !== undefined && rawPromptTemplate !== null) {
+    if (typeof rawPromptTemplate !== "string" || !rawPromptTemplate.trim()) {
+      throw new Error("tg-agent: prompt.template must be a non-empty string");
+    }
+    promptTemplate = rawPromptTemplate;
+  }
+  const prompt: PromptOptions = {};
+  if (promptNote !== undefined) prompt.note = promptNote;
+  if (promptReplyHint !== undefined) prompt.replyHint = promptReplyHint;
+  if (promptExtra !== undefined) prompt.extra = promptExtra;
+  if (promptTemplate !== undefined) prompt.template = promptTemplate;
+
   return {
     token,
     tokenFile,
@@ -151,6 +199,7 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
     passReactionEmoji,
     reactions,
+    prompt,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     ownerChatId:
       opts.ownerChatId !== undefined && Number.isFinite(Number(opts.ownerChatId)) ? Number(opts.ownerChatId) : undefined,

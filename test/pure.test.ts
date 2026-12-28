@@ -388,6 +388,36 @@ test("loadConfig reads token file and env overrides", () => {
     assert.equal(cfg.messageDebounceMs, 1500);
     assert.equal(loadConfig({ tokenFile, messageDebounceMs: 0 }, dir).messageDebounceMs, 0);
     assert.equal(loadConfig({ tokenFile, messageDebounceMs: 250 }, dir).messageDebounceMs, 250);
+    assert.deepEqual(cfg.prompt, {});
+    const cfgPrompt = loadConfig(
+      {
+        tokenFile,
+        prompt: { note: "Своя приписка", replyHint: null, extra: "Правило", template: "{text}" },
+      },
+      dir,
+    );
+    assert.deepEqual(cfgPrompt.prompt, {
+      note: "Своя приписка",
+      replyHint: null,
+      extra: "Правило",
+      template: "{text}",
+    });
+    const cfgFlatPrompt = loadConfig(
+      { tokenFile, promptNote: "Flat note", promptReplyHint: "Flat hint", promptExtra: "Flat extra", promptTemplate: "{text}" },
+      dir,
+    );
+    assert.deepEqual(cfgFlatPrompt.prompt, {
+      note: "Flat note",
+      replyHint: "Flat hint",
+      extra: "Flat extra",
+      template: "{text}",
+    });
+    const cfgPrec = loadConfig({ tokenFile, prompt: { note: "Nested" }, promptNote: "Flat" }, dir);
+    assert.equal(cfgPrec.prompt.note, "Nested");
+    assert.throws(() => loadConfig({ tokenFile, prompt: "x" }, dir), /options\.prompt must be an object/);
+    assert.throws(() => loadConfig({ tokenFile, prompt: { note: 5 } }, dir), /prompt\.note must be a string/);
+    assert.throws(() => loadConfig({ tokenFile, prompt: { extra: 5 } }, dir), /prompt\.extra must be a string/);
+    assert.throws(() => loadConfig({ tokenFile, prompt: { template: "  " } }, dir), /prompt\.template must be a non-empty/);
     const cfgNs = loadConfig({ tokenFile, namespace: "work" }, dir);
     assert.equal(cfgNs.archiveFile, join(dir, ".tg-agent", "work", "archive.jsonl"));
     assert.equal(cfg.passReactionEmoji, "✍");
@@ -676,4 +706,71 @@ test("archive date bounds and truncated line joining helpers", () => {
   assert.match(cut, /\n…ещё \d+$/);
   const n = Number(cut.match(/…ещё (\d+)/)![1]);
   assert.ok(n > 0 && n < 100);
+});
+
+test("buildPromptText prompt options: defaults, note/replyHint overrides, extra and full template", () => {
+  const origin = {
+    chatId: -100,
+    alias: "work",
+    title: "Work",
+    userId: 7,
+    userName: "Vasya",
+    messageId: 42,
+    threadId: 5,
+    addressed: false,
+    addressedReason: "not_addressed",
+    botUsername: "mybot",
+  };
+  const base = buildPromptText(origin, "привет");
+  const explicit = buildPromptText(origin, "привет", {});
+  assert.equal(explicit, base, "defaults must match current behavior");
+  assert.match(base, /\[note: сообщение в групповом чате не адресовано тебе явно \(нет упоминания @mybot.*telegram_pass\(\)\.\]/);
+  assert.ok(base.includes('[reply via telegram_send({"to":"origin","text":"..."}) — plain final text is NOT delivered to Telegram]'));
+
+  // custom note inner text
+  const customNote = buildPromptText(origin, "привет", { note: "Своя приписка" });
+  assert.match(customNote, /\[note: Своя приписка\]/);
+  assert.ok(!customNote.includes("Если это обычный разговор"));
+  // note only applies when addressed=false; null/"" disable it
+  assert.ok(!buildPromptText({ ...origin, addressed: true }, "x", { note: "ignored" }).includes("[note:"));
+  for (const n of [null, ""] as Array<string | null>) {
+    const t = buildPromptText(origin, "x", { note: n });
+    assert.ok(!t.includes("[note:"), `note ${JSON.stringify(n)} disabled`);
+  }
+
+  // replyHint replacement / disable
+  const customHint = buildPromptText(origin, "x", { replyHint: "[CUSTOM HINT]" });
+  assert.ok(customHint.includes("[CUSTOM HINT]"));
+  assert.ok(!customHint.includes("plain final text is NOT delivered"));
+  for (const h of [null, ""] as Array<string | null>) {
+    const t = buildPromptText({ ...origin, addressed: true }, "x", { replyHint: h });
+    assert.ok(!t.includes("[reply via telegram_send"));
+  }
+
+  // extra block at end of default template (after note)
+  const extra = buildPromptText(origin, "x", { extra: "ДОП. ПРАВИЛО" });
+  assert.ok(extra.includes("[note:"));
+  assert.ok(extra.endsWith("\nДОП. ПРАВИЛО"));
+  assert.ok(extra.indexOf("ДОП. ПРАВИЛО") > extra.indexOf("[note:"));
+  assert.ok(buildPromptText({ ...origin, addressed: true }, "x", { extra: "RULE" }).endsWith("\nRULE"));
+
+  // full template with main and extra placeholders; unknown placeholders stay as-is
+  const textReply = {
+    ...origin,
+    reply: { messageId: 9, author: "A", text: "q" },
+  };
+  const tmpl = buildPromptText(origin, "ТЕКСТ", {
+    template:
+      "BEGIN|{header}|{replyLine}|{text}|{replyHint}|{noteText}|{chat}|{chatId}|{sender}|{msgId}|{addressed}|{reason}|{do_not_touch}|END",
+    note: "NOTE_INNER",
+    replyHint: "HINT",
+  });
+  assert.match(tmpl, /^BEGIN\|\[telegram /);
+  assert.match(tmpl, /\|ТЕКСТ\|HINT\|NOTE_INNER\|work\|-100\|Vasya \(id=7\)\|42\|no\|not_addressed\|\{do_not_touch\}\|END$/);
+  const tmplReply = buildPromptText(textReply, "T", { template: "{replyLine}{text}" });
+  assert.match(tmplReply, /^reply_to: msg_id=9 от A: "q"\nT$/);
+
+  // custom template without {extra} still appends extra at the very end; with {extra} no duplicate
+  assert.equal(buildPromptText(origin, "T", { template: "{text}", extra: "E" }), "T\nE");
+  assert.equal(buildPromptText(origin, "T", { template: "{extra}:{text}", extra: "E" }), "E:T");
 });

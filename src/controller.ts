@@ -1695,7 +1695,7 @@ export class TgAgent {
       return;
     }
     const prompt = (id: string, item: QueueItem) => {
-      const payload: any = { sessionID: id, text: buildPromptText(item.origin, item.text), delivery: "steer" };
+      const payload: any = { sessionID: id, text: buildPromptText(item.origin, item.text, this.cfg.prompt), delivery: "steer" };
       if (item.files && item.files.length > 0) payload.files = item.files;
       return this.ctx.session.prompt(payload);
     };
@@ -1740,7 +1740,7 @@ export class TgAgent {
     try {
       const payload: any = {
         sessionID,
-        text: buildPromptText(item.origin, item.text),
+        text: buildPromptText(item.origin, item.text, this.cfg.prompt),
         delivery: "steer",
       };
       if (item.files && item.files.length > 0) payload.files = item.files;
