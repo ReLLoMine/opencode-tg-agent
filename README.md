@@ -42,6 +42,20 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
     `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
     `<project>/.tg-agent/archive.jsonl`);
+  - `telegram_since({chat?, afterMessageId?})` — новые сообщения чата после курсора
+    последнего просмотра (курсор хранится в KV `tg.since` по chat_id и двигается
+    автоматически; `afterMessageId` перекрывает стартовую точку, но не откатывает курсор);
+  - `telegram_context({messageId, chat?, before?, after?})` — окно соседних сообщений
+    архива вокруг `messageId` (по умолчанию 3 до / 3 после, до 20) + цитата целевого
+    сообщения (`> …`);
+  - `telegram_ask({text, options[], multiple?, to?/chat?, thread?, timeoutSec?})` —
+    вопрос с inline-кнопками (callback_data с одноразовым токеном `q:<token>:<index>`),
+    ждёт ответ пользователя и возвращает выбранный вариант(ы) агенту; `multiple: true`
+    позволяет отметить несколько кнопок и нажать «✅ Готово» (есть «✖ Отмена»), иначе
+    решает первый клик; `timeoutSec` по умолчанию 60 (до 3600). После ответа/таймаута/
+    отмены кнопки снимаются (`editMessageText` с пустой клавиатурой), вопрос (`out` с
+    `event: "ask"`) и ответ (`direction: "ask"`) пишутся в архив; повторные клики по
+    старому токену получают «Устарело.»;
   - `telegram_status()` — диагностика: текущая сессия, одобренные чаты, lease/poller
     (owner, возраст, TTL, heartbeat), offset, активные ходы и очередь, размер архива и
     медиа-каталога, бот (`getMe`) и ключевые опции;
@@ -63,6 +77,14 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   доходит — `queued` меняется на `working` и дальше как обычно (снятие / `pass` / `error`).
   Дефолты: `working 🤔`, `queued 🥱`, `error 🤡`; `pass ✍`. Все эмодзи валидируются по
   allowlist Bot API реакций при загрузке конфига (опции `reactions` и `passReactionEmoji`).
+- **Дебаунс входящих**: несколько сообщений подряд в одном чате (не media group) копятся
+  окном `messageDebounceMs` (по умолчанию 1500 мс; 0 — выключить) и отдаются агенту одним
+  промптом с объединёнными текстами (как captions media group); `addressed` считается по
+  любому сообщению пачки (и по последнему) — в `groupPolicy: "addressed"` достаточно
+  упоминания в любом из них; команды `/start`, `/help`, `/chats`, `/pending`, `/new`,
+  `/sessions`, `/resume` обрабатываются сразу (накопленная пачка перед командой
+  сбрасывается первым промптом), ответы форм — тоже без задержки; медиа-группы идут своим
+  путём `mediaGroupDelayMs`. Таймеры дебаунса очищаются при `stop()`/reload.
 - **Системные события** (не через модель): `permission.asked` → компактные карточки с
   кнопками **только в приватные одобренные чаты** (действие + первые ~3 строки/≤300
   символов сути; только владельцу в приват, первый ответ побеждает; после
@@ -139,6 +161,15 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   эмодзи) подписаны в `allowed_updates`, но агента не будят — пишутся в архив как события
   (`direction: "reaction"`, кто/chat/message_id/+emoji/−emoji) и видны через
   `telegram_history` / `telegram_search`.
+- **Сеть и лимиты (`TelegramApi`)**: `TelegramApi.call` ретраит `429` с ожиданием
+  `parameters.retry_after` (или заголовка `Retry-After`, либо разбора `retry after N`),
+  ограничивая попытки (`maxAttempts`, по умолчанию 4) и максимальное ожидание
+  (`maxRetryWaitMs`, 30000 мс); `5xx` и сетевые ошибки ретраятся с экспоненциальным
+  backoff (`retryBackoffMs`, 500 мс); на таймауте write-методы (всё, кроме `get*`) **не**
+  ретраятся, чтобы не задвоить операцию, а `get*` ретраятся; `429` для write безопасен и
+  ретраится. Пейсинг — простой token-bucket без зависимостей: не более ~1 сообщения/сек в
+  чат, 20/мин в группу/супергруппу/канал (chat_id < 0), 30/сек глобально; очередь
+  сериализует отправку (`sendMessage`, медиа/стикеры/альбомы) и не даёт превышать лимиты.
 - **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
   409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
   idle-эвикшена location). При `stop()`/горячей перезагрузке (watcher) best-effort (таймаут
@@ -228,6 +259,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `pollTimeoutSec` | 50 | long-poll timeout |
 | `groupPolicy` | `all` | `all` — любое сообщение в группе будит агента (он сам решает по `addressed`); `addressed` — только mention/reply/команда |
 | `mediaGroupDelayMs` | 1200 | окно склейки альбома (media group) в один триггер |
+| `messageDebounceMs` | 1500 | окно дебаунса подряд идущих сообщений одного чата в один промпт (0 — выключить; команды/формы/media group не дебаунсятся) |
 | `reactions` | `{ working: "🤔", queued: "🥱", error: "🤡" }` | статус-реакции: `working` (в работе), `queued` (в очереди), `error` (ошибка); можно также `pass` (перекрывает `passReactionEmoji`). Все значения — из Bot API allowlist реакций, при невалидном эмодзи плагин не стартует с понятной ошибкой |
 | `passReactionEmoji` | `✍` | реакция на `telegram_pass` (допустимый reaction-эмодзи Bot API; альтернатива — `reactions.pass`) |
 | `passReactionTtlMs` | 5000 | через сколько мс снимать `passReactionEmoji` после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |

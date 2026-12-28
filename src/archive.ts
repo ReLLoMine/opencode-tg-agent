@@ -127,6 +127,39 @@ export class MessageArchive {
     return out;
   }
 
+  /** All entries of a chat after a message id, chronological (newest capped at 100). */
+  since(chatId: number, afterMessageId: number, limit = 100): ArchivedMsg[] {
+    const all = this.readAll()
+      .filter((m) => m.chatId === chatId && m.messageId > afterMessageId)
+      .sort((a, b) => a.ts - b.ts || a.messageId - b.messageId);
+    const cap = Math.min(Math.max(limit, 1), 100);
+    return all.length > cap ? all.slice(-cap) : all;
+  }
+
+  /** Neighbors around messageId in one chat (target + up to `before`/`after` archived entries). */
+  window(input: {
+    chatId: number;
+    messageId: number;
+    before: number;
+    after: number;
+  }): { before: ArchivedMsg[]; target?: ArchivedMsg; after: ArchivedMsg[] } {
+    const all = this.readAll()
+      .filter((m) => m.chatId === input.chatId)
+      .sort((a, b) => a.ts - b.ts || a.messageId - b.messageId);
+    let idx = all.findIndex(
+      (m) => m.messageId === input.messageId && (m.direction === "in" || m.direction === "out"),
+    );
+    if (idx < 0) idx = all.findIndex((m) => m.messageId === input.messageId);
+    if (idx < 0) return { before: [], after: [] };
+    const beforeN = Math.min(Math.max(Math.floor(input.before), 0), 50);
+    const afterN = Math.min(Math.max(Math.floor(input.after), 0), 50);
+    return {
+      before: all.slice(Math.max(0, idx - beforeN), idx),
+      target: all[idx],
+      after: all.slice(idx + 1, idx + 1 + afterN),
+    };
+  }
+
   read(input: { chatId: number; beforeMessageId?: number; limit?: number; threadId?: number }): ArchivedMsg[] {
     const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
     const all = this.readAll().filter(

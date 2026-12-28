@@ -65,6 +65,7 @@ const K_ACCESS = "tg.access";
 const K_PENDING = "tg.pending";
 const K_OFFSET = "tg.offset";
 const K_SESSION = "tg.session";
+const K_SINCE = "tg.since";
 const K_SESSIONS = "tg.sessions";
 const K_LEASE = "tg.lease";
 const K_OWNER = "tg.owner";
@@ -2950,6 +2951,69 @@ export class TgAgent {
     });
     if (msgs.length === 0) return `История чата ${target.alias} пуста.`;
     return `История ${target.alias} (${target.chatId}):\n${msgs.map(formatHistoryLine).join("\n")}`;
+  }
+
+  /** New archived messages in a chat after a per-chat cursor persisted in KV storage. */
+  async toolSince(input: { chat?: string; afterMessageId?: number } = {}): Promise<string> {
+    await this.refreshState();
+    const target = this.resolveHistoryChat(input?.chat);
+    const rawCursors = await this.ctx.storage.get(this.kk(K_SINCE)).catch(() => undefined);
+    const cursors =
+      rawCursors && typeof rawCursors === "object" && !Array.isArray(rawCursors)
+        ? ({ ...(rawCursors as Record<string, number>) } as Record<string, number>)
+        : {};
+    const key = String(target.chatId);
+    const existing = typeof cursors[key] === "number" && Number.isFinite(cursors[key]) ? cursors[key] : undefined;
+    const explicit =
+      input?.afterMessageId !== undefined && Number.isFinite(Number(input.afterMessageId))
+        ? Math.max(0, Math.floor(Number(input.afterMessageId)))
+        : undefined;
+    const after = explicit ?? existing ?? 0;
+    const msgs = this.archive.since(target.chatId, after);
+    const maxId = msgs.reduce((m, x) => Math.max(m, x.messageId), 0);
+    const nextCursor = Math.max(existing ?? 0, maxId, explicit ?? 0);
+    if (explicit !== undefined || msgs.length > 0) {
+      if (existing !== nextCursor) {
+        cursors[key] = nextCursor;
+        await this.ctx.storage.set(this.kk(K_SINCE), cursors).catch((e: unknown) => this.warn("save since cursor", e));
+      }
+    }
+    if (msgs.length === 0) {
+      return `Новых сообщений в ${target.alias} (chat_id ${target.chatId}) после #${after} нет.`;
+    }
+    const header =
+      msgs.length >= 100
+        ? `Новые сообщения ${target.alias} (chat_id ${target.chatId}) после #${after} (показаны последние 100):`
+        : `Новые сообщения ${target.alias} (chat_id ${target.chatId}) после #${after}:`;
+    return `${header}\n${msgs.map(formatHistoryLine).join("\n")}`;
+  }
+
+  /** Neighbor window around a message (before/after entries) plus a quote of the target message. */
+  async toolContext(input: {
+    chat?: string;
+    messageId?: number;
+    before?: number;
+    after?: number;
+  }): Promise<string> {
+    await this.refreshState();
+    const messageId = Number(input?.messageId);
+    if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
+    const target = this.resolveHistoryChat(input?.chat);
+    const parseWindow = (v: unknown, fallback: number): number => {
+      const n = Number(v);
+      return v !== undefined && v !== null && Number.isFinite(n) ? Math.min(20, Math.max(0, Math.floor(n))) : fallback;
+    };
+    const before = parseWindow(input?.before, 3);
+    const after = parseWindow(input?.after, 3);
+    const win = this.archive.window({ chatId: target.chatId, messageId, before, after });
+    if (!win.target) throw new Error(`Сообщение #${messageId} не найдено в архиве чата ${target.alias}.`);
+    const lines: string[] = [];
+    for (const m of win.before) lines.push(formatHistoryLine(m));
+    lines.push(formatHistoryLine(win.target));
+    const quote = (win.target.text ?? (win.target.media ? `[${win.target.media}]` : "[empty]")).trim();
+    lines.push(`> ${quote.replace(/\n/g, "\n> ")}`);
+    for (const m of win.after) lines.push(formatHistoryLine(m));
+    return `Контекст ${target.alias} (chat_id ${target.chatId}) вокруг #${messageId}:\n${lines.join("\n")}`;
   }
 
   async toolSearch(input: { query?: string; chat?: string; limit?: number; thread?: number }): Promise<string> {

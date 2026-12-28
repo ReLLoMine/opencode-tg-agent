@@ -339,6 +339,44 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "since",
+        description:
+          "Return new archived Telegram messages in a chat since the last viewed message id. " +
+          "The per-chat cursor is stored in KV storage and advanced on every call; pass afterMessageId to override " +
+          'the starting point without rewinding the cursor. Default chat: origin.',
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default origin)" },
+            afterMessageId: { type: "number", description: "Optional: only messages with message_id greater than this" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolSince(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "context",
+        description:
+          "Show the context window around an archived message: up to before/after neighbor messages (default 3 each, max 20) " +
+          "plus a quote of the target message. Default chat: origin.",
+        input: {
+          type: "object",
+          properties: {
+            chat: { type: "string", description: "Alias or chat_id (default origin)" },
+            messageId: { type: "number", description: "Target Telegram message_id" },
+            before: { type: "number", description: "How many messages before the target (0-20, default 3)" },
+            after: { type: "number", description: "How many messages after the target (0-20, default 3)" },
+          },
+          required: ["messageId"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolContext(input ?? {}) }),
+      });
+
+      editor.add({
         name: "search",
         description:
           "Full-text substring search over the Telegram message archive (all approved chats, or one chat). " +

@@ -2702,3 +2702,87 @@ test("telegram_ask stop settles pending ask and clears timer", async () => {
     h.cleanup();
   }
 });
+
+test("telegram_since returns new messages after per-chat KV cursor, advances it, supports afterMessageId override", async () => {
+  const h = makeHarness();
+  try {
+    for (const [chatId, id, text] of [
+      [-100, 10, "старое"],
+      [-100, 11, "ещё"],
+      [-100, 12, "последнее"],
+      [200, 20, "личка"],
+    ] as Array<[number, number, string]>) {
+      h.archive.append({ chatId, messageId: id, ts: id, direction: "in", userName: "Vasya", text });
+    }
+    let res = await h.agent.toolSince({ chat: "work" });
+    assert.match(res, /Новые сообщения work \(chat_id -100\) после #0:/);
+    assert.match(res, /#10.*старое/);
+    assert.match(res, /#12.*последнее/);
+    assert.ok(!res.includes("личка"));
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["-100"], 12);
+
+    // no new messages: cursor stays
+    res = await h.agent.toolSince({ chat: "work" });
+    assert.match(res, /после #12 нет/);
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["-100"], 12);
+
+    // new message arrives -> only it; OUT/event entries with newer message ids included too
+    h.archive.append({ chatId: -100, messageId: 13, ts: 13, direction: "in", userId: 7, userName: "Vasya", text: "новое" });
+    h.archive.append({ chatId: -100, messageId: 13, ts: 14, direction: "edit", userId: 7, userName: "Vasya", text: "новое (edited)" });
+    res = await h.agent.toolSince({ chat: "work" });
+    assert.match(res, /после #12:/);
+    assert.match(res, /новое/);
+    assert.ok(!res.includes("старое"));
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["-100"], 13);
+
+    // explicit afterMessageId overrides reading from cursor, but does not rewind it
+    h.archive.append({ chatId: -100, messageId: 14, ts: 15, direction: "out", userName: "agent", text: "ответ" });
+    res = await h.agent.toolSince({ chat: "work", afterMessageId: 12 });
+    assert.match(res, /после #12:/);
+    assert.match(res, /новое/);
+    assert.match(res, /ответ/);
+    assert.ok(!res.includes("старое"));
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["-100"], 14);
+
+    // separate cursor for another chat; first view returns its archive
+    res = await h.agent.toolSince({ chat: "me" });
+    assert.match(res, /личка/);
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["200"], 20);
+    assert.equal((h.ctx.storage.map.get("tg.since") as any)["-100"], 14);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_context returns neighbor window and quotes the target message", async () => {
+  const h = makeHarness();
+  try {
+    for (let id = 10; id <= 17; id++) {
+      h.archive.append({
+        chatId: -100,
+        messageId: id,
+        ts: id,
+        direction: id % 2 === 0 ? "out" : "in",
+        userName: id % 2 === 0 ? "agent" : "Vasya",
+        text: `сообщение ${id}`,
+      });
+    }
+    const res = await h.agent.toolContext({ chat: "work", messageId: 13, before: 2, after: 1 });
+    assert.match(res, /Контекст work \(chat_id -100\) вокруг #13:/);
+    assert.match(res, /#11.*сообщение 11/);
+    assert.match(res, /#12.*сообщение 12/);
+    assert.match(res, /#13.*сообщение 13/);
+    assert.match(res, /^> сообщение 13$/m, "target quoted");
+    assert.match(res, /#14.*сообщение 14/);
+    assert.ok(!res.includes("сообщение 10"), "outside before window");
+    assert.ok(!res.includes("сообщение 15"), "outside after window");
+
+    const edge = await h.agent.toolContext({ chat: "work", messageId: 10, before: 5, after: 0 });
+    assert.match(edge, /^> сообщение 10$/m);
+    assert.ok(!edge.includes("сообщение 11"));
+    await assert.rejects(() => h.agent.toolContext({ chat: "work", messageId: 999 }), /не найдено в архиве/);
+    await assert.rejects(() => h.agent.toolContext({ chat: "work" } as any), /messageId is required/);
+  } finally {
+    h.cleanup();
+  }
+});
