@@ -2339,12 +2339,20 @@ export class TgAgent {
     return `Сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}) отредактировано.`;
   }
 
+  /** Delete any message the bot can delete (its own, or any with admin delete rights); archive history is kept. */
   async toolDelete(input: { chat?: string; messageId?: number }): Promise<string> {
     await this.refreshState();
     const messageId = Number(input?.messageId);
     if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
     const target = this.resolveHistoryChat(input?.chat);
-    await this.api.deleteMessage(target.chatId, messageId);
+    try {
+      await this.api.deleteMessage(target.chatId, messageId);
+    } catch (e) {
+      throw new Error(
+        `Не удалось удалить сообщение ${messageId} в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}. ` +
+          "Бот может удалить только своё сообщение; чужие сообщения — только если он администратор чата с правом удаления сообщений.",
+      );
+    }
     this.archive.append({
       chatId: target.chatId,
       messageId,

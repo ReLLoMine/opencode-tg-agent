@@ -211,7 +211,10 @@ export default Plugin.define({
 
       editor.add({
         name: "delete",
-        description: "Delete a message previously sent by the bot. Default chat: origin.",
+        description:
+          "Delete any message the bot is allowed to delete: its own messages, or any message in a chat where the bot is an " +
+          "administrator with delete-messages rights. Default chat: origin. If deletion is not allowed, returns a clear error " +
+          "explaining the bot/admin rights. Archive history is kept as is (a delete event is appended on success).",
         input: {
           type: "object",
           properties: {

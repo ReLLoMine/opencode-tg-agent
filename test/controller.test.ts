@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
 import { MessageArchive } from "../src/archive.ts";
+import { TelegramError } from "../src/telegram.ts";
 import type { AgentConfig } from "../src/config.ts";
 
 function makeHarness() {
@@ -1832,6 +1833,44 @@ test("telegram_commands: empty getMyCommands menu is reported", async () => {
   try {
     const res = await h.agent.toolCommands({ action: "get" });
     assert.match(res, /Меню команд \(getMyCommands\): пусто\./);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_delete: clear permission error and archive unchanged; admin-capable delete archives event", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 700, "сохранить в архиве"));
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const origDelete = h.api.deleteMessage;
+    h.api.deleteMessage = async () => {
+      throw new TelegramError("deleteMessage", {
+        ok: false,
+        error_code: 400,
+        description: "Bad Request: message can't be deleted",
+      });
+    };
+    await assert.rejects(
+      () => h.agent.toolDelete({ chat: "work", messageId: 700 }),
+      (e: any) => {
+        assert.match(e.message, /Не удалось удалить сообщение 700 в work \(chat_id -100\): deleteMessage: 400 Bad Request: message can't be deleted/);
+        assert.match(e.message, /только своё сообщение/);
+        assert.match(e.message, /администратор чата с правом удаления/);
+        return true;
+      },
+    );
+    const histAfterFail = h.archive.read({ chatId: -100, limit: 100 });
+    assert.ok(histAfterFail.some((m) => m.messageId === 700 && m.direction === "in"), "existing archive stays as is");
+    assert.equal(histAfterFail.some((m) => m.direction === "delete"), false, "no delete event on failure");
+
+    // with admin rights Telegram permits deleting someone else's message
+    h.api.deleteMessage = origDelete;
+    const ok = await h.agent.toolDelete({ chat: "work", messageId: 700 });
+    assert.match(ok, /Сообщение 700 в work \(chat_id -100\) удалено\./);
+    assert.ok(h.deleted.some((d) => d.chatId === -100 && d.messageId === 700));
+    assert.ok(h.archive.read({ chatId: -100, limit: 100 }).some((m) => m.messageId === 700 && m.direction === "delete"));
+    await assert.rejects(() => h.agent.toolDelete({ chat: "work", messageId: 0 }), /messageId is required/);
   } finally {
     h.cleanup();
   }
