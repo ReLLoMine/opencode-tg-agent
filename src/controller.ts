@@ -159,6 +159,7 @@ export class TgAgent {
   private permissionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private forms = new Map<string, PendingForm>();
   private mediaGroups = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
+  private messageDebounce = new Map<string, { msgs: InboundMessage[]; timer: ReturnType<typeof setTimeout> }>();
   private pollMeta = new Map<string, { chatId: number; messageId: number }>();
   private stickerSets = new Map<
     string,
@@ -261,6 +262,8 @@ export class TgAgent {
     this.timers = [];
     for (const g of this.mediaGroups.values()) clearTimeout(g.timer);
     this.mediaGroups.clear();
+    for (const b of this.messageDebounce.values()) clearTimeout(b.timer);
+    this.messageDebounce.clear();
     for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
     this.reactionTimers.clear();
     for (const t of this.permissionTimers.values()) clearTimeout(t);
@@ -856,6 +859,9 @@ export class TgAgent {
 
     const text = (m.text || m.eventText || "").trim();
     const command = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+    if (["/start", "/help", "/chats", "/pending", "/new", "/sessions", "/resume"].includes(command)) {
+      await this.flushMessageDebounceForChat(m.chatId);
+    }
 
     if (command === "/start" || command === "/help") {
       await this.sendText(m.chatId, command === "/start" ? "**👋 Привет!**\n\n" + HELP_TEXT_MD : HELP_TEXT_MD);
@@ -890,6 +896,21 @@ export class TgAgent {
     if (this.forms.size > 0 && text && !m.event) {
       const consumed = await this.consumeFormAnswer(m.chatId, text);
       if (consumed) return;
+    }
+
+    if (!text && !m.media && !m.eventText) return;
+
+    // Debounce consecutive plain messages in the same chat (not media groups, not commands/form
+    // answers): collect for messageDebounceMs and trigger the agent once with combined text.
+    if (this.cfg.messageDebounceMs > 0 && !m.mediaGroupId) {
+      const key = String(m.chatId);
+      const existing = this.messageDebounce.get(key);
+      if (existing) clearTimeout(existing.timer);
+      const msgs = existing ? existing.msgs : [];
+      msgs.push(m);
+      const timer = setTimeout(() => void this.flushMessageDebounce(key), this.cfg.messageDebounceMs);
+      this.messageDebounce.set(key, { msgs, timer });
+      return;
     }
 
     let files: FileRef[] = [];
@@ -1008,6 +1029,79 @@ export class TgAgent {
 
   private isGroup(m: InboundMessage): boolean {
     return m.chatType === "group" || m.chatType === "supergroup";
+  }
+
+  /** Flush a per-chat debounce buffer as one prompt (combine texts like a media group; addressed by any/last). */
+  private async flushMessageDebounce(key: string): Promise<void> {
+    const b = this.messageDebounce.get(key);
+    if (!b) return;
+    this.messageDebounce.delete(key);
+    const msgs = b.msgs;
+    if (msgs.length === 0) return;
+    const last = msgs[msgs.length - 1];
+    const entry = this.access[String(last.chatId)];
+    if (!entry) return;
+
+    const files: FileRef[] = [];
+    const mediaNotes: string[] = [];
+    for (const mm of msgs) {
+      if (mm.media && mm.mediaFileId && DOWNLOADABLE_MEDIA.has(mm.media)) {
+        const res = await this.fetchInboundMedia(mm);
+        if ("skipped" in res) {
+          mediaNotes.push(`[вложение ${mm.media} пропущено: ${res.skipped}${this.stickerMetaSuffix(mm)}]`);
+        } else if (mm.media === "photo" || mm.media === "document") {
+          files.push(res.file);
+        } else {
+          mediaNotes.push(this.describeMediaAttachment(mm, res));
+        }
+      }
+    }
+    const texts = msgs.map((mm) => (mm.text || mm.eventText || "").trim()).filter(Boolean);
+    const mediaMsgs = msgs.filter((mm) => mm.media);
+    const kinds = [...new Set(mediaMsgs.map((mm) => mm.media).filter(Boolean))].join("/");
+    const fallback = mediaMsgs.length > 0 ? `(вложения: ${mediaMsgs.length} ${kinds || "файлов"})` : "";
+    const base = texts.join("\n") || fallback;
+    if (!base && files.length === 0 && mediaNotes.length === 0) return;
+
+    let addressed = false;
+    let reason = "not_addressed";
+    for (const mm of msgs) {
+      const a = this.computeAddressing(mm, (mm.text || mm.eventText || "").trim());
+      if (a.addressed) {
+        addressed = true;
+        reason = a.reason;
+      }
+    }
+    if (this.isGroup(last) && this.cfg.groupPolicy === "addressed" && !addressed) return;
+
+    const agentText = [base, ...mediaNotes].filter(Boolean).join("\n");
+    const origin: Origin = {
+      chatId: last.chatId,
+      alias: entry.alias,
+      title: entry.title,
+      userId: last.fromId,
+      userName: last.fromName,
+      messageId: last.messageId,
+      threadId: last.threadId,
+      addressed,
+      addressedReason: reason,
+      botUsername: this.botUsername,
+      ...(last.fromIsBot ? { senderIsBot: true } : {}),
+      ...(last.event ? { event: last.event } : {}),
+      ...(last.forwardFrom ? { forwardFrom: last.forwardFrom } : {}),
+      ...(last.replyTo !== undefined
+        ? { reply: { messageId: last.replyTo, author: last.replyToAuthor, text: last.replyToText ?? "" } }
+        : {}),
+    };
+    await this.trigger(origin, agentText, files.length > 0 ? files : undefined);
+    await this.saveAccess();
+  }
+
+  /** Flush any buffered debounce messages for a chat (e.g. before executing a bot command). */
+  private async flushMessageDebounceForChat(chatId: number): Promise<void> {
+    for (const key of [...this.messageDebounce.keys()]) {
+      if (key === String(chatId) || key.startsWith(`${chatId}:`)) await this.flushMessageDebounce(key);
+    }
   }
 
   private computeAddressing(m: InboundMessage, text: string): { addressed: boolean; reason: string } {

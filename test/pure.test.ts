@@ -383,6 +383,9 @@ test("loadConfig reads token file and env overrides", () => {
     assert.equal(cfg.apiBase, "https://api.telegram.org");
     assert.equal(cfg.mediaDir, join(dir, ".media", "telegram"));
     assert.equal(cfg.archiveFile, join(dir, ".tg-agent", "archive.jsonl"));
+    assert.equal(cfg.messageDebounceMs, 1500);
+    assert.equal(loadConfig({ tokenFile, messageDebounceMs: 0 }, dir).messageDebounceMs, 0);
+    assert.equal(loadConfig({ tokenFile, messageDebounceMs: 250 }, dir).messageDebounceMs, 250);
     const cfgNs = loadConfig({ tokenFile, namespace: "work" }, dir);
     assert.equal(cfgNs.archiveFile, join(dir, ".tg-agent", "work", "archive.jsonl"));
     assert.equal(cfg.passReactionEmoji, "✍");

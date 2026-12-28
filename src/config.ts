@@ -19,6 +19,7 @@ export interface AgentConfig {
   pollTimeoutSec: number;
   groupPolicy: "all" | "addressed";
   mediaGroupDelayMs: number;
+  messageDebounceMs: number;
   passReactionTtlMs: number;
   passReactionEmoji: string;
   reactions: {
@@ -141,6 +142,12 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     pollTimeoutSec: Number(opts.pollTimeoutSec) > 0 ? Number(opts.pollTimeoutSec) : 50,
     groupPolicy: opts.groupPolicy === "addressed" ? "addressed" : "all",
     mediaGroupDelayMs: Number(opts.mediaGroupDelayMs) >= 0 ? Number(opts.mediaGroupDelayMs) : 1200,
+    messageDebounceMs:
+      opts.messageDebounceMs !== undefined &&
+      Number.isFinite(Number(opts.messageDebounceMs)) &&
+      Number(opts.messageDebounceMs) >= 0
+        ? Number(opts.messageDebounceMs)
+        : 1500,
     passReactionTtlMs: Number(opts.passReactionTtlMs) >= 0 ? Number(opts.passReactionTtlMs) : 5_000,
     passReactionEmoji,
     reactions,

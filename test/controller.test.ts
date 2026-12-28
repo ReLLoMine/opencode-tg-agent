@@ -24,6 +24,7 @@ function makeHarness() {
     pollTimeoutSec: 1,
     groupPolicy: "all",
     mediaGroupDelayMs: 5,
+    messageDebounceMs: 0,
     passReactionTtlMs: 60_000,
     passReactionEmoji: "✍",
     reactions: { working: "🤔", queued: "🥱", error: "🤡" },
@@ -2463,4 +2464,88 @@ test("TelegramApi pacer enforces 1 msg/sec per chat, 20/min per group, 30/sec gl
   assert.equal(callTimes.length, 31);
   assert.ok(callTimes[30] >= 1000 && callTimes[30] < 1200, `31st call at ${callTimes[30]}ms`);
   assert.ok(callTimes[29] < 1000, "30 calls fit into the first second");
+});
+
+test("message debounce combines consecutive messages in a chat into one prompt; commands bypass", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.messageDebounceMs = 40;
+    await h.agent.handleMessage(h.msg(200, 901, "первое"));
+    await h.agent.handleMessage(h.msg(200, 902, "второе"));
+    await h.agent.handleMessage(h.msg(200, 903, "третье"));
+    assert.equal(h.prompts.length, 0, "must wait for debounce window");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /первое\nвторое\nтретье/);
+    assert.match(h.prompts[0].text, /msg_id=903/, "origin uses the last message");
+    assert.equal(h.archive.read({ chatId: 200, limit: 100 }).filter((x) => x.direction === "in").length, 3);
+
+    // built-in command is answered immediately, not debounced
+    const before = h.sent.length;
+    await h.agent.handleMessage(h.msg(200, 904, "/help"));
+    assert.ok(h.sent.length > before);
+    assert.match(h.sent.at(-1)!.text, /Агент в Telegram/);
+    assert.equal(h.prompts.length, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.prompts.length, 1, "command must not become an agent prompt");
+
+    // media group is not debounced into this path (uses flushMediaGroup) — skip here, covered elsewhere
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("message debounce addressed: any message addressed (not only last) triggers in groupPolicy=addressed", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.messageDebounceMs = 30;
+    h.agent.cfg.groupPolicy = "addressed";
+    h.agent.botUsername = "mybot";
+    const base = {
+      chat: { id: -100, type: "supergroup", title: "Work" },
+      from: { id: 7, is_bot: false, first_name: "Vasya" },
+      date: Math.floor(Date.now() / 1000),
+    };
+    // first addressed (mention), last not addressed -> any-addressed wins
+    await h.agent.handleMessage({
+      ...base,
+      message_id: 911,
+      text: "@mybot проверь",
+      entities: [{ type: "mention", offset: 0, length: 6 }],
+    });
+    await h.agent.handleMessage({ ...base, message_id: 912, text: "и ещё деталь" });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(h.prompts.length, 1);
+    assert.match(h.prompts[0].text, /@mybot проверь\nи ещё деталь/);
+    assert.match(h.prompts[0].text, /addressed="yes"/);
+
+    // neither message addressed -> no trigger; archived only
+    await h.agent.handleMessage({ ...base, message_id: 913, text: "просто болтаю" });
+    await h.agent.handleMessage({ ...base, message_id: 914, text: "без упоминаний" });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(h.prompts.length, 1);
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
+});
+
+test("message debounce can be disabled with messageDebounceMs=0 and flushes before /command", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.messageDebounceMs = 0;
+    await h.agent.handleMessage(h.msg(200, 921, "сразу"));
+    assert.equal(h.prompts.length, 1, "disabled debounce triggers immediately");
+
+    h.agent.cfg.messageDebounceMs = 50;
+    await h.agent.handleMessage(h.msg(200, 922, "до команды"));
+    await h.agent.handleMessage(h.msg(200, 923, "/help"));
+    assert.equal(h.prompts.length, 2, "pending buffer flushed before built-in command");
+    assert.match(h.prompts[1].text, /до команды/);
+    assert.ok(h.sent.some((x) => /Агент в Telegram/.test(x.text)));
+  } finally {
+    await h.agent.stop();
+    h.cleanup();
+  }
 });
