@@ -280,6 +280,28 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "tts",
+        description:
+          "Optional text-to-speech voice reply: synthesize text locally (espeak-ng/espeak or piper with TG_AGENT_PIPER_MODEL / " +
+          "TG_AGENT_TTS_BIN hook), convert to ogg/opus via ffmpeg libopus and send as Telegram voice via sendVoice. " +
+          "Default chat: origin; optional thread/replyTo. If no local TTS is installed returns a clear error (no heavy deps bundled).",
+        input: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Text to speak" },
+            to: { type: "string", description: 'Target: "origin", alias, or numeric chat_id (default origin)' },
+            chat: { type: "string", description: "Alias for to" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
+            replyTo: { type: "number", description: "Optional Telegram message_id to reply to" },
+          },
+          required: ["text"],
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolTts(input ?? {}) }),
+      });
+
+      editor.add({
         name: "pin",
         description:
           "Pin a message in an approved chat (pinChatMessage). silent=true passes disable_notification. " +

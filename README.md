@@ -39,9 +39,24 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     (≤50 МБ) из локального файла;
   - `telegram_pass()` — осознанно промолчать (`✍` по умолчанию: `passReactionEmoji` или
     `reactions.pass`, с автоснятием по `passReactionTtlMs`);
-  - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
-    `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
-    `<project>/.tg-agent/archive.jsonl`);
+  - `telegram_chats()`, `telegram_history({chat?, before?, limit?, from?, since?, until?, sort?, thread?})`,
+    `telegram_search({query, chat?, limit?, from?, since?, until?, sort?, thread?})` — чаты и архив
+    переписки (JSONL, `<project>/.tg-agent/archive.jsonl`). Фильтры: `from` (автор — имя,
+    `@username` или user id, регистронезависимая подстрока), `since`/`until` (ISO дата/время,
+    `YYYY-MM-DD`, Unix секунды/мс; `until` с датой включает весь день), `thread`, `limit`,
+    `sort: "asc" | "desc"` (по умолчанию последние N в хронологическом порядке). Длинные
+    выдачи обрезаются до ~4000 символов с пометкой `…ещё N`;
+  - `telegram_pin({messageId, chat?/to?, silent?, thread?})`, `telegram_unpin({messageId?, chat?/to?, thread?})` —
+    `pinChatMessage`/`unpinChatMessage` (silent → `disable_notification: true`; в архив пишутся
+    события `direction: "pin"`/`"unpin"`; без `messageId` unpin снимает последний закреплённый);
+  - `telegram_forward({messageId, from?, to?/chat?, thread?})` — `forwardMessage` между
+    одобренными чатами (`from` — источник, по умолчанию origin; `to`/`chat` — назначение,
+    по умолчанию origin; `thread` → `message_thread_id` целевого топика); в архив
+    назначения пишется `out`-запись `[forward <source> #<id>] <текст>` с `forwardFrom`;
+  - `telegram_tts({text, to?/chat?, thread?, replyTo?})` — опциональные голосовые: локальный
+    TTS (espeak-ng/espeak/piper) → WAV → `ffmpeg` libopus → ogg/opus → `sendVoice`; файл
+    сохраняется в `<mediaDir>/tts/`, архив — `[voice] <текст…>` с `mediaPath`; если локального
+    TTS нет, инструмент возвращает понятную ошибку с подсказкой (см. раздел TTS);
   - `telegram_since({chat?, afterMessageId?})` — новые сообщения чата после курсора
     последнего просмотра (курсор хранится в KV `tg.since` по chat_id и двигается
     автоматически; `afterMessageId` перекрывает стартовую точку, но не откатывает курсор);
@@ -170,6 +185,21 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   ретраится. Пейсинг — простой token-bucket без зависимостей: не более ~1 сообщения/сек в
   чат, 20/мин в группу/супергруппу/канал (chat_id < 0), 30/сек глобально; очередь
   сериализует отправку (`sendMessage`, медиа/стикеры/альбомы) и не даёт превышать лимиты.
+- **Контракт ошибок**: `TelegramError` несёт поля `method`, `code`, `description`,
+  `retry_after` (в т.ч. разобранный из `retry after N`), `migrate_to_chat_id`, `hint` и
+  форматируется как несколько строк:
+  ```
+  sendMessage: 403 Forbidden: ...
+  code: 403
+  description: Forbidden: ...
+  hint: Нет прав: бот не администратор чата или не имеет нужного права (проверьте права администратора/бота).
+  ```
+  `hint` подсказывает причину: `401` → токен (`TG_AGENT_BOT_TOKEN`/`tokenFile`), `429` →
+  повторить через `retry_after=N`, `403` → права администратора/бота, `400` → параметры
+  запроса, `409` → webhook/другой poller; при `migrate_to_chat_id` в hint добавляется новый
+  `chat_id`. Все ошибки инструментов (`telegram_*`), включая обёртки удаления/закрепления/
+  пересылки и результаты `send_file`/`sticker`/`send`, используют это форматирование
+  (`formatTelegramError`/`describeError`).
 - **Lifecycle**: long-poll `getUpdates` с лизой в `ctx.storage` (один поллер на токен,
   409/429/бэкофф), offset в `ctx.storage`, keep-alive (пинг сессией раз в 45 мин от
   idle-эвикшена location). При `stop()`/горячей перезагрузке (watcher) best-effort (таймаут
@@ -315,6 +345,36 @@ npm run typecheck
 [`docs/audit-and-plan.md`](docs/audit-and-plan.md). Медиа-часть — в отдельном репо
 [opencode-media-plugin](https://github.com/ReLLoMine/opencode-media-plugin).
 
+## TTS для голосовых (опционально)
+
+Плагин **не тянет** TTS-зависимости и не устанавливает движки. Инструмент
+`telegram_tts({text, to?})` — хук, который использует уже установленный локальный TTS:
+
+- `espeak-ng` или `espeak` (ищутся в `PATH`; вызов `-f <txt> -w <wav>`);
+- `piper` — если задан `TG_AGENT_PIPER_MODEL` (путь к `.onnx`-модели), опционально
+  `TG_AGENT_PIPER_BIN` (по умолчанию `piper`);
+- `TG_AGENT_TTS_BIN` — явный путь к espeak-совместимому бинарнику (или piper при
+  `TG_AGENT_PIPER_MODEL`), удобно для нестандартной установки/тестов.
+
+Далее WAV конвертируется через `ffmpeg` (`-c:a libopus -b:a 32k -ar 48000 -ac 1`) в
+`<mediaDir>/tts/tts_<ts>_<rand>.ogg` и отправляется `sendVoice` с учётом `thread`/`replyTo`;
+в архив пишется `out`-запись `[voice] <текст>` с `mediaPath`. Если ни один движок не найден
+(или нет `ffmpeg`/libopus), инструмент возвращает понятную ошибку с инструкцией. На GoodPC
+на момент проверки `espeak-ng`/`piper` не установлены (ffmpeg с libopus есть), поэтому
+голосовые появятся после установки, например `sudo apt install espeak-ng install espeak-ng`, либо через
+`TG_AGENT_TTS_BIN`.
+
+## Webhook-транспорт — future (не реализован)
+
+Оценка: переключение с long-poll на webhook — **средне-крупный рефакторинг**, в этой
+итерации сознательно отложено. Что потребуется: публичный HTTPS-эндпоинт (reverse proxy +
+TLS/secret), регистрация `setWebhook` с `secret_token` и валидация заголовка
+`X-Telegram-Bot-Api-Secret-Token`, HTTP-роут внутри/рядом с OpenCode V2 (текущий плагин
+работает только через long-poll `getUpdates`), замена offset-курсора на дедупликацию по
+`update_id`/очередь, защита от параллельной обработки и согласование с lease в KV,
+корректная жизнь при reload/недоступности тоннеля и fallback на polling. Пока остаётся
+long-poll с лизой, ретраями и пейсингом — для одного пилотного инстанса этого достаточно.
+
 ## Ограничения
 
 - Реализовано: текст/caption, фото, документы, видео, video_note, голосовые, audio, стикеры,
@@ -322,12 +382,16 @@ npm run typecheck
   викторины (+ `poll_answer` в архив), геолокация/venue/контакты, сервисные события
   участников, форум-топики (thread-aware ответы/история), каналы (`channel_post`),
   исходящие альбомы/голосовые/редактирование/удаление/reply-цитаты, расширенный Markdown,
-  ретеншн архива, `namespace` для нескольких инстансов.
+  ретеншн архива, `namespace` для нескольких инстансов, фильтры истории/поиска и обрезка
+  вывода, единый контракт ошибок, `telegram_ask`, `telegram_since`/`telegram_context`,
+  `telegram_pin`/`telegram_unpin`/`telegram_forward`, хук `telegram_tts` (нужен локальный
+  TTS-движок).
 - Осталось (в основном L / инфраструктура): webhook-транспорт вместо long-poll (нужен
-  публичный HTTPS/secret), inline-режим, web apps/платежи/звёзды, настоящий мультибот в
-  одном процессе (сейчас `namespace` + отдельные копии/инстансы), редактирование/удаление
-  исходных записей архива (сейчас события edit добавляются), TTS-голосовые (sendVoice
-  есть — передавай .ogg), расширенные форматирования вне Telegram HTML.
+  публичный HTTPS/secret — оценка в разделе выше), inline-режим, web apps/платежи/звёзды,
+  настоящий мультибот в одном процессе (сейчас `namespace` + отдельные копии/инстансы),
+  редактирование/удаление исходных записей архива (сейчас события edit добавляются),
+  установка локального TTS-движка для голосовых (хук готов), расширенные форматирования
+  вне Telegram HTML.
 - `form`-карточки и pending permissions живут в памяти: после рестарта
   permission-карточка остаётся неотвеченной (её можно ответить из TUI), форма — нет.
 - Архив читается/ищется сканированием JSONL (без индекса), ретеншена нет.

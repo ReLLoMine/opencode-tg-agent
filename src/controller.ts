@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
@@ -2871,6 +2871,184 @@ export class TgAgent {
     return emoji
       ? `Реакция ${emoji} поставлена на сообщение ${messageId} в ${target.alias}.`
       : `Реакция снята с сообщения ${messageId} в ${target.alias}.`;
+  }
+
+  private spawnCapture(
+    bin: string,
+    args: string[],
+    stdinText?: string,
+    timeoutMs = 30_000,
+  ): Promise<{ code: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let stdout = "";
+      let stderr = "";
+      let child: ReturnType<typeof spawn>;
+      const finish = (res: { code: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        try {
+          child?.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish({
+          code: null,
+          stdout,
+          stderr,
+          error: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }) as NodeJS.ErrnoException,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      try {
+        child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+      } catch (e) {
+        finish({ code: null, stdout, stderr, error: e as NodeJS.ErrnoException });
+        return;
+      }
+      child.on("error", (e) => finish({ code: null, stdout, stderr, error: e as NodeJS.ErrnoException }));
+      child.stdout?.on("data", (d) => (stdout += d.toString()));
+      child.stderr?.on("data", (d) => (stderr += d.toString()));
+      child.on("close", (code) => finish({ code, stdout, stderr }));
+      if (stdinText !== undefined) child.stdin?.end(stdinText);
+      else child.stdin?.end();
+    });
+  }
+
+  /** Optional local TTS hook: espeak-ng/espeak/piper -> wav -> ogg/opus via ffmpeg -> sendVoice. */
+  async toolTts(input: {
+    text?: string;
+    to?: string;
+    chat?: string;
+    thread?: number;
+    replyTo?: number;
+  } = {}): Promise<string> {
+    await this.refreshState();
+    const text = String(input?.text ?? "").trim();
+    if (!text) throw new Error("text is required");
+    const target = this.resolveTargets(input?.to ?? input?.chat ?? "origin")[0];
+    const threadId = this.threadFor(target, input?.thread);
+    const dir = join(this.cfg.mediaDir, "tts");
+    mkdirSync(dir, { recursive: true });
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const txtPath = join(dir, `tts_${stamp}.txt`);
+    const wavPath = join(dir, `tts_${stamp}.wav`);
+    const oggPath = join(dir, `tts_${stamp}.ogg`);
+    writeFileSync(txtPath, text, "utf8");
+
+    const override = process.env.TG_AGENT_TTS_BIN?.trim();
+    const piperModel = process.env.TG_AGENT_PIPER_MODEL?.trim();
+    const candidates: Array<{ kind: "espeak" | "piper"; bin: string; model?: string }> = [];
+    if (override) {
+      candidates.push({
+        kind: /piper/i.test(override) || piperModel ? "piper" : "espeak",
+        bin: override,
+        model: piperModel,
+      });
+    } else {
+      if (piperModel) candidates.push({ kind: "piper", bin: process.env.TG_AGENT_PIPER_BIN?.trim() || "piper", model: piperModel });
+      candidates.push({ kind: "espeak", bin: "espeak-ng" }, { kind: "espeak", bin: "espeak" });
+    }
+    let synthError = "";
+    let synthesized = false;
+    for (const cand of candidates) {
+      let r: Awaited<ReturnType<TgAgent["spawnCapture"]>>;
+      if (cand.kind === "piper") {
+        if (!cand.model) {
+          synthError = `${cand.bin}: не задан TG_AGENT_PIPER_MODEL`;
+          continue;
+        }
+        r = await this.spawnCapture(cand.bin, ["--model", cand.model, "--output_file", wavPath], text);
+      } else {
+        r = await this.spawnCapture(cand.bin, ["-f", txtPath, "-w", wavPath]);
+      }
+      const enoent = r.error && (r.error as any).code === "ENOENT";
+      if (enoent) {
+        synthError = `${cand.bin}: not found`;
+        continue;
+      }
+      if (r.error || r.code !== 0 || !existsSync(wavPath) || statSync(wavPath).size === 0) {
+        synthError = `${cand.bin}: ${r.error?.message ?? (r.stderr.trim() || `exit ${r.code}`)}`;
+        continue;
+      }
+      synthesized = true;
+      break;
+    }
+    if (!synthesized) {
+      for (const p of [txtPath, wavPath]) {
+        try {
+          if (existsSync(p)) unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error(
+        `Локальный TTS недоступен (espeak-ng/espeak/piper): ${synthError || "бинарник не найден"}. ` +
+          "Установите espeak-ng (или piper + модель) либо задайте TG_AGENT_TTS_BIN / TG_AGENT_PIPER_MODEL; " +
+          "см. README, раздел TTS.",
+      );
+    }
+    const ff = await this.spawnCapture("ffmpeg", [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      wavPath,
+      "-c:a",
+      "libopus",
+      "-b:a",
+      "32k",
+      "-ar",
+      "48000",
+      "-ac",
+      "1",
+      oggPath,
+    ]);
+    for (const p of [txtPath, wavPath]) {
+      try {
+        if (existsSync(p)) unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+    if (ff.error || ff.code !== 0 || !existsSync(oggPath) || statSync(oggPath).size === 0) {
+      try {
+        if (existsSync(oggPath)) unlinkSync(oggPath);
+      } catch {
+        // ignore
+      }
+      const detail = ff.error?.message ?? (ff.stderr.trim() || `ffmpeg exit ${ff.code}`);
+      throw new Error(`TTS: не удалось конвертировать голос в ogg/opus через ffmpeg: ${detail}`);
+    }
+    try {
+      const bytes = readFileSync(oggPath);
+      const sentRes = await this.withChatMigration(target.chatId, (id) =>
+        this.api.sendVoice(id, basename(oggPath), new Uint8Array(bytes), undefined, threadId, input?.replyTo),
+      );
+      target.chatId = sentRes.chatId;
+      const sent = sentRes.result;
+      const snippet = text.slice(0, 200);
+      this.appendOutbound(target.chatId, sent.message_id, `[voice] ${snippet}`, {
+        mediaPath: oggPath,
+        threadId,
+        replyTo: input?.replyTo,
+      });
+      const turn = this.activeTurn();
+      if (turn) {
+        turn.explicit = true;
+        turn.sent.push({ chatId: target.chatId, text: `[voice] ${text.slice(0, 80)}` });
+      }
+      return `Голосовое отправлено: ${target.alias} (chat_id ${target.chatId}) message_id=${sent.message_id} (${basename(oggPath)}, ${bytes.length} Б).`;
+    } catch (e) {
+      throw new Error(
+        `Не удалось отправить голосовое в ${target.alias} (chat_id ${target.chatId}): ${describeError(e)}`,
+      );
+    }
   }
 
   /** Pin a message in an approved chat (pinChatMessage; silent -> disable_notification). */

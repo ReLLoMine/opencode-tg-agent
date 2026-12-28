@@ -25,13 +25,31 @@
   `thread`-фильтр в истории/поиске;
 - каналы (`channel_post`) для одобренных чатов-kind `channel`;
 - исходящие: `telegram_send` (Markdown, replyTo/quote/thread), `telegram_send_file`
-  (фото/документ/voice/альбом), `telegram_edit`, `telegram_delete`, typing на длинных ходах;
+  (фото/документ/voice/альбом), `telegram_edit`, `telegram_delete`, `telegram_pin`/`unpin`,
+  `telegram_forward`, `telegram_ask` (inline-кнопки, one-time token, single/multiple,
+  timeout), typing на длинных ходах;
+- история/поиск: фильтры `from`/`since`/`until`/`sort`/`limit`, обрезка вывода ~4000 с
+  `…ещё N`, `telegram_since` (курсор в KV) и `telegram_context` (окно + цитата);
+- `telegram_status`, `telegram_commands`, read-only `telegram_api`, единый контракт ошибок
+  (`code`/`description`/`retry_after`/`migrate_to_chat_id`/`hint`);
+- сеть: retry/backoff (`429` retry_after, `5xx`/network), token-bucket пейсинг (1/сек чат,
+  20/мин группа, 30/сек глобально), таймаут write не ретраится;
+- дебаунс входящих (`messageDebounceMs`, кроме команд/форм/media group) и настраиваемые
+  статус-реакции (`reactions.working/queued/error`, `passReactionEmoji`);
+- стикеры/паки (`telegram_stickers`, `telegram_sticker`, `telegram_sticker_preview` с
+  атласом), миграция группы в супергруппу (service-сообщение + retry по ошибке send);
+- опциональный TTS-хук `telegram_tts` (espeak-ng/espeak/piper → ffmpeg ogg/opus → sendVoice);
+  на GoodPC движок пока не установлен, хук возвращает понятную ошибку;
 - Markdown: таблицы → `<pre>`, цитаты → `<blockquote>`, спойлеры, strikethrough;
 - ретеншн архива (`archiveMaxBytes`/`archiveRetentionDays`), `namespace` для инстансов;
 - кроссплатформенные относительные пути от каталога проекта (`mediaDir`, `archiveFile`).
 
 Осталось (L / инфраструктура):
-- webhook-транспорт вместо long-poll (публичный HTTPS + secret);
+- **webhook-транспорт — future, не реализован**: нужен публичный HTTPS-эндпоинт + secret,
+  HTTP-роут рядом с OpenCode V2, `setWebhook`, дедупликация `update_id`/очередь вместо
+  offset, согласование с lease/reload и fallback на polling; для одного пилотного инстанса
+  long-poll с лизой/ретраями/пейсингом достаточно (подробнее — README, раздел Webhook);
 - inline-режим, web apps, платежи/звёзды;
 - полноценный мультибот в одном процессе (`namespace` + отдельные инстансы — частичное решение);
-- редактирование/удаление старых записей архива (сейчас edit — отдельные события), TTS для voice.
+- редактирование/удаление старых записей архива (сейчас edit — отдельные события),
+  установка локального TTS-движка на хост (хук `telegram_tts` уже есть).

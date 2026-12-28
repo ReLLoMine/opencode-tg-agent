@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
@@ -3078,6 +3078,61 @@ test("telegram_forward forwards between chats, passes destination topic, and arc
       },
     );
   } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_tts returns clear error without local TTS and hooks espeak-compatible engine -> ogg/opus voice", async () => {
+  const h = makeHarness();
+  const oldBin = process.env.TG_AGENT_TTS_BIN;
+  const oldModel = process.env.TG_AGENT_PIPER_MODEL;
+  try {
+    await assert.rejects(() => h.agent.toolTts({ text: "  ", to: "me" }), /text is required/);
+    process.env.TG_AGENT_TTS_BIN = "/nonexistent/espeak-ng-for-test";
+    delete process.env.TG_AGENT_PIPER_MODEL;
+    await assert.rejects(
+      () => h.agent.toolTts({ text: "привет", to: "me" }),
+      /Локальный TTS недоступен.*not found.*TG_AGENT_TTS_BIN/s,
+    );
+    assert.equal(h.media.filter((m) => m.kind === "voice").length, 0);
+
+    // fake espeak-ng-compatible engine writing a valid silent WAV
+    const script = join(h.ctx.location.directory, "fake-tts.cjs");
+    writeFileSync(
+      script,
+      `#!/usr/bin/env node
+const fs = require("fs");
+const a = process.argv.slice(2);
+const out = a[a.indexOf("-w") + 1];
+const rate = 8000, n = 1600, data = Buffer.alloc(n * 2);
+const hd = Buffer.alloc(44);
+hd.write("RIFF", 0); hd.writeUInt32LE(36 + data.length, 4); hd.write("WAVE", 8);
+hd.write("fmt ", 12); hd.writeUInt32LE(16, 16); hd.writeUInt16LE(1, 20); hd.writeUInt16LE(1, 22);
+hd.writeUInt32LE(rate, 24); hd.writeUInt32LE(rate * 2, 28); hd.writeUInt16LE(2, 32); hd.writeUInt16LE(16, 34);
+hd.write("data", 36); hd.writeUInt32LE(data.length, 40);
+fs.writeFileSync(out, Buffer.concat([hd, data]));
+`,
+      "utf8",
+    );
+    chmodSync(script, 0o755);
+    process.env.TG_AGENT_TTS_BIN = script;
+    const res = await h.agent.toolTts({ text: "привет мир", to: "me", thread: 5, replyTo: 7 });
+    assert.match(res, /Голосовое отправлено: me \(chat_id 200\) message_id=\d+ \(tts_\d+_[a-z0-9]+\.ogg, \d+ Б\)/);
+    const voice = h.media.filter((m) => m.kind === "voice").at(-1)!;
+    assert.equal(voice.chatId, 200);
+    assert.match(voice.filename, /^tts_\d+_[a-z0-9]+\.ogg$/);
+    assert.equal(voice.threadId, 5);
+    assert.equal(voice.replyTo, 7);
+    const out = h.archive.read({ chatId: 200, limit: 100 }).find((m) => (m.mediaPath ?? "").endsWith(".ogg"))!;
+    assert.ok(out, "voice archived with mediaPath");
+    assert.match(out.text ?? "", /^\[voice\] привет мир/);
+    assert.ok(existsSync(out.mediaPath!), "ogg file saved in mediaDir/tts");
+    assert.ok(out.mediaPath!.startsWith(join(h.cfg.mediaDir, "tts")));
+  } finally {
+    if (oldBin === undefined) delete process.env.TG_AGENT_TTS_BIN;
+    else process.env.TG_AGENT_TTS_BIN = oldBin;
+    if (oldModel === undefined) delete process.env.TG_AGENT_PIPER_MODEL;
+    else process.env.TG_AGENT_PIPER_MODEL = oldModel;
     h.cleanup();
   }
 });
