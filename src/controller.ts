@@ -7,6 +7,7 @@ import { expandHome, type AgentConfig } from "./config.ts";
 import { MessageArchive } from "./archive.ts";
 import { TelegramApi, TelegramError, type InlineKeyboard } from "./telegram.ts";
 import {
+  ALLOWED_REACTION_EMOJIS,
   API_RESULT_MAX_CHARS,
   BOT_COMMANDS,
   HELP_TEXT_MD,
@@ -14,6 +15,7 @@ import {
   READ_ONLY_API_METHODS,
   approvePending,
   buildPromptText,
+  canonicalAllowedReaction,
   formatChatsMd,
   formatNoPreviousSessionMd,
   formatPendingMd,
@@ -836,21 +838,28 @@ export class TgAgent {
    * Single place for message reactions: cancels any pending pass-reaction auto-clear for the message
    * (a newer reaction must not be removed by an old timer) and optionally schedules one.
    */
-  private async applyReaction(chatId: number, messageId: number, emoji: string, clearAfterMs?: number): Promise<void> {
+  private async applyReaction(chatId: number, messageId: number, emoji: string, clearAfterMs?: number): Promise<boolean> {
     const key = `${chatId}:${messageId}`;
     const prev = this.reactionTimers.get(key);
     if (prev) {
       clearTimeout(prev.timer);
       this.reactionTimers.delete(key);
     }
+    const ok = await this.api.setReaction(chatId, messageId, emoji);
+    if (!ok) {
+      // Do not update bookkeeping/status state: the old reaction (e.g. 👀) is still on the message
+      // and finishTurn/stop will clear it as usual.
+      this.warn(`reaction "${emoji || "clear"}" was not applied on ${key}`);
+      return false;
+    }
     this.currentReaction.set(key, emoji);
-    await this.api.setReaction(chatId, messageId, emoji);
     if (emoji && clearAfterMs && clearAfterMs > 0) {
       const token = ++this.reactionToken;
       const timer = setTimeout(() => void this.clearPassReaction(chatId, messageId, token), clearAfterMs);
       timer.unref?.();
       this.reactionTimers.set(key, { timer, token });
     }
+    return true;
   }
 
   private async clearPassReaction(chatId: number, messageId: number, token: number): Promise<void> {
@@ -860,8 +869,9 @@ export class TgAgent {
     this.reactionTimers.delete(key);
     if (this.agentReactionKeys.has(key)) return;
     if (this.currentReaction.get(key) !== this.cfg.passReactionEmoji) return;
-    this.currentReaction.set(key, "");
-    await this.api.setReaction(chatId, messageId, "");
+    const ok = await this.api.setReaction(chatId, messageId, "");
+    if (ok) this.currentReaction.set(key, "");
+    else this.warn(`failed to clear pass reaction on ${key}`);
   }
 
   /** Inline prompt note for a downloaded media attachment (sticker includes file_id/pack/emoji/flags). */
@@ -2400,15 +2410,30 @@ export class TgAgent {
     const messageId = Number(input?.messageId);
     if (!Number.isFinite(messageId) || messageId <= 0) throw new Error("messageId is required");
     const raw = input?.emoji === undefined || input?.emoji === null ? "" : String(input.emoji);
-    const emoji = raw.trim();
-    if (emoji && (/\s/.test(emoji) || emoji.length > 32)) {
-      throw new Error("emoji: expected a single emoji (or empty string to remove the reaction)");
+    const trimmed = raw.trim();
+    if (trimmed && (/\s/.test(trimmed) || trimmed.length > 32)) {
+      throw new Error("emoji: expected a single emoji from Telegram allowed reactions (or empty string to remove the reaction)");
+    }
+    const emoji: string = trimmed ? (canonicalAllowedReaction(trimmed) ?? "") : "";
+    if (trimmed && !emoji) {
+      throw new Error(
+        `Реакция "${trimmed}" не поддерживается Telegram (REACTION_INVALID). ` +
+          `Разрешённые реакции Bot API: ${ALLOWED_REACTION_EMOJIS.join(" ")}. ` +
+          "Передай пустую строку emoji, чтобы снять реакцию.",
+      );
     }
     const chatArg = input?.chat && String(input.chat).trim() ? input.chat : (input?.to ?? input?.chat);
     const target = this.resolveHistoryChat(chatArg);
     const key = `${target.chatId}:${messageId}`;
     const prev = this.currentReaction.get(key) ?? "";
-    await this.applyReaction(target.chatId, messageId, emoji);
+    const ok = await this.applyReaction(target.chatId, messageId, emoji);
+    if (!ok) {
+      const what = emoji ? `поставить реакцию ${emoji}` : "снять реакцию";
+      throw new Error(
+        `Не удалось ${what} на сообщении ${messageId} в ${target.alias} (chat_id ${target.chatId}): ` +
+          "Telegram отклонил setMessageReaction (подробности в логе). Статус-реакции (👀 и т.п.) снимаются как обычно.",
+      );
+    }
     if (emoji) this.agentReactionKeys.add(key);
     else this.agentReactionKeys.delete(key);
     const added = emoji && emoji !== prev ? [emoji] : [];

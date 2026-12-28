@@ -8,6 +8,8 @@ import {
   approvePending,
   buildPromptText,
   describeFormFields,
+  ALLOWED_REACTION_EMOJIS,
+  canonicalAllowedReaction,
   formatChatsMd,
   formatExecutionError,
   formatPendingMd,
@@ -582,4 +584,16 @@ test("pretty bot command formatting helpers (mdSafeText, chats, pending, help)",
   assert.match(formatPendingMd([]), /_Заявок нет\._/);
   assert.match(HELP_TEXT_MD, /\*\*🤖 Агент в Telegram\*\*/);
   assert.match(HELP_TEXT_MD, /• \/chats — список одобренных чатов/);
+});
+
+test("allowed reaction emoji helper: canonical list and variation-selector normalization", () => {
+  assert.equal(ALLOWED_REACTION_EMOJIS.length, 30);
+  assert.equal(canonicalAllowedReaction("🤣"), "🤣");
+  assert.equal(canonicalAllowedReaction("❤️"), "❤");
+  assert.equal(canonicalAllowedReaction("🕊️"), "🕊");
+  assert.equal(canonicalAllowedReaction("❤️‍🔥"), "❤‍🔥");
+  assert.equal(canonicalAllowedReaction("😝"), undefined);
+  assert.equal(canonicalAllowedReaction("😆"), undefined);
+  assert.equal(canonicalAllowedReaction("😂"), undefined);
+  assert.equal(canonicalAllowedReaction(""), undefined);
 });

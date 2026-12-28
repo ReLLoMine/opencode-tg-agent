@@ -3,6 +3,7 @@ import { loadConfig } from "./config.ts";
 import { TelegramApi } from "./telegram.ts";
 import { MessageArchive } from "./archive.ts";
 import { TgAgent } from "./controller.ts";
+import { ALLOWED_REACTION_EMOJIS } from "./pure.ts";
 
 /**
  * OpenCode V2 server plugin.
@@ -252,13 +253,20 @@ export default Plugin.define({
         name: "reaction",
         description:
           "Set or remove a Telegram reaction on a message (default chat: origin). Use it instead of a text reply for a funny meme, " +
-          "acknowledgement, etc: e.g. emoji 😂 / 🎉 / 👍 and then telegram_pass() (or just end the turn) to stay silent. " +
-          "messageId is required; emoji is one emoji, or empty string to remove the reaction. The reaction is preserved from " +
-          "automatic status cleanup (finishTurn/stop). Logged to archive as a reaction event.",
+          "acknowledgement, etc: e.g. emoji 🤣 / 🎉 / 👍 and then telegram_pass() (or just end the turn) to stay silent. " +
+          "messageId is required; emoji MUST be one of the Bot API allowed reactions: " +
+          ALLOWED_REACTION_EMOJIS.join(" ") +
+          " (or empty string to remove the reaction). Unsupported emojis return a clear error before calling Telegram. " +
+          "The reaction is preserved from automatic status cleanup (finishTurn/stop) only if Telegram accepted it; if it failed, " +
+          "status reactions like 👀 are cleared as usual. Logged to archive as a reaction event on success.",
         input: {
           type: "object",
           properties: {
-            emoji: { type: "string", description: "Single emoji to set, or empty string to remove the reaction" },
+            emoji: {
+              type: "string",
+              description:
+                "Allowed Bot API reaction emoji (" + ALLOWED_REACTION_EMOJIS.join(" ") + "), or empty string to remove the reaction",
+            },
             messageId: { type: "number", description: "Telegram message_id to react to" },
             chat: { type: "string", description: "Alias or chat_id (default: origin)" },
             to: { type: "string", description: "Alias or chat_id (alias for chat; default origin)" },

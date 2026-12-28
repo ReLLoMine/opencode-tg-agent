@@ -105,9 +105,12 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   любое при правах администратора с правом удаления; при отказе — понятная ошибка про
   права; архив остаётся как есть, при успехе добавляется событие `delete`),
   `telegram_reaction({emoji, messageId, chat?/to?, thread?})` (поставить/снять реакцию на
-  сообщение; можно молча поставить 😂/🎉/👍 и вызвать `telegram_pass()`; реакция агента
-  защищена от автоочистки статусов `finishTurn`/`stop`, пишется в архив как `reaction` с
-  `userName: "agent"`), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
+  сообщение; можно молча поставить 🤣/🎉/👍 и вызвать `telegram_pass()`; допускаются
+  только эмодзи из списка Bot API: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 🤣 ⚡,
+  иначе — понятная ошибка до вызова API; реакция агента защищена от автоочистки статусов
+  `finishTurn`/`stop` только если Telegram её принял, при отказе `setMessageReaction`
+  ошибка логируется, ключ не добавляется и 👀 снимаются как обычно; пишется в архив как
+  `reaction` с `userName: "agent"` только при успехе), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
   `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
   (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
   (`agent edited: …`, `agent deleted`); typing-индикатор обновляется каждые `typingIntervalMs` (4 с) на длинных

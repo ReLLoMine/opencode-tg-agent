@@ -75,6 +75,25 @@ export function formatPendingMd(
   return lines.join("\n");
 }
 
+/** Emojis accepted by Telegram Bot API setMessageReaction (REACTION_INVALID otherwise). */
+export const ALLOWED_REACTION_EMOJIS = [
+  "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱",
+  "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
+  "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
+] as const;
+
+/** Compare reaction emojis ignoring variation selector U+FE0F (❤️ vs ❤, 🕊️ vs 🕊). */
+export function normalizeReactionEmoji(emoji: string): string {
+  return String(emoji ?? "").replace(/\uFE0F/g, "").trim();
+}
+
+/** Return the canonical allowed Bot API reaction emoji, or undefined if unsupported. */
+export function canonicalAllowedReaction(emoji: string): string | undefined {
+  const norm = normalizeReactionEmoji(emoji);
+  if (!norm) return undefined;
+  return ALLOWED_REACTION_EMOJIS.find((a) => normalizeReactionEmoji(a) === norm);
+}
+
 /** Read-only Bot API methods allowed through the generic telegram_api tool. */
 export const READ_ONLY_API_METHODS = [
   "getMe",

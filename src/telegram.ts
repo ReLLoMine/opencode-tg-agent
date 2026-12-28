@@ -253,11 +253,19 @@ export class TelegramApi {
     }).catch(() => undefined);
   }
 
-  setReaction(chatId: number, messageId: number, emoji: string) {
-    return this.call("setMessageReaction", {
-      chat_id: chatId,
-      message_id: messageId,
-      reaction: emoji ? [{ type: "emoji", emoji }] : [],
-    }).catch(() => undefined);
+  /** Set/clear a reaction; logs Telegram failures instead of swallowing them and returns success. */
+  async setReaction(chatId: number, messageId: number, emoji: string): Promise<boolean> {
+    try {
+      await this.call("setMessageReaction", {
+        chat_id: chatId,
+        message_id: messageId,
+        reaction: emoji ? [{ type: "emoji", emoji }] : [],
+      });
+      return true;
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      console.warn(`[tg-agent] setMessageReaction failed for ${chatId}:${messageId} (${emoji || "clear"}): ${detail}`);
+      return false;
+    }
   }
 }

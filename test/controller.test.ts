@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TgAgent } from "../src/controller.ts";
 import { MessageArchive } from "../src/archive.ts";
-import { TelegramError } from "../src/telegram.ts";
+import { TelegramApi, TelegramError } from "../src/telegram.ts";
 import type { AgentConfig } from "../src/config.ts";
 
 function makeHarness() {
@@ -98,6 +98,7 @@ function makeHarness() {
     },
     setReaction: async (chatId: number, messageId: number, emoji: string) => {
       reactions.push({ chatId, messageId, emoji });
+      return true;
     },
     fileCalls: [] as string[],
     getFile: async (fileId: string) => {
@@ -1267,20 +1268,20 @@ test("telegram_reaction sets reaction, survives finish/pass/stop, logged as agen
   const h = makeHarness();
   try {
     await h.agent.handleMessage(h.msg(-100, 300, "смешной мем"));
-    const res = await h.agent.toolReaction({ emoji: "😂", messageId: 300 });
-    assert.match(res, /😂.*300.*work/);
+    const res = await h.agent.toolReaction({ emoji: "🤣", messageId: 300 });
+    assert.match(res, /🤣.*300.*work/);
     // agent chooses silence: pass must not overwrite the reaction with pass emoji or clear it
     h.agent.toolPass();
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const forMsg = (chatId: number, messageId: number) =>
       h.reactions.filter((r) => r.chatId === chatId && r.messageId === messageId).map((r) => r.emoji);
-    assert.deepEqual(forMsg(-100, 300), ["👀", "😂"]); // no auto ✍ / "" after
+    assert.deepEqual(forMsg(-100, 300), ["👀", "🤣"]); // no auto ✍ / "" after
     const hist = h.archive.read({ chatId: -100 });
     const ev = hist.find((m) => m.direction === "reaction" && m.messageId === 300 && m.userName === "agent");
     assert.ok(ev, "agent reaction event archived");
-    assert.deepEqual(ev!.reaction, { added: ["😂"], removed: ["👀"] });
+    assert.deepEqual(ev!.reaction, { added: ["🤣"], removed: ["👀"] });
     const lines = await h.agent.toolHistory({ chat: "work" });
-    assert.match(lines, /#300 agent reaction: \+😂/);
+    assert.match(lines, /#300 agent reaction: \+🤣/);
     const found = await h.agent.toolSearch({ query: "agent reaction" });
     assert.match(found, /#300/);
 
@@ -1309,7 +1310,7 @@ test("telegram_reaction with empty emoji removes reaction; validates single emoj
     assert.deepEqual(evs[0].reaction, { added: ["🎉"], removed: ["👀"] });
     assert.deepEqual(evs[1].reaction, { added: [], removed: ["🎉"] });
     await assert.rejects(() => h.agent.toolReaction({ emoji: "a b", messageId: 301 }), /single emoji/);
-    await assert.rejects(() => h.agent.toolReaction({ emoji: "😂" } as any), /messageId is required/);
+    await assert.rejects(() => h.agent.toolReaction({ emoji: "🤣" } as any), /messageId is required/);
   } finally {
     h.cleanup();
   }
@@ -1942,5 +1943,102 @@ test("telegram_api truncates long JSON result with a clear note", async () => {
     assert.ok(!res.includes('"file_id": "f79"'), "tail must be truncated");
   } finally {
     h.cleanup();
+  }
+});
+
+test("telegram_reaction rejects unsupported emojis before calling API; accepts allowed with variation selectors", async () => {
+  const h = makeHarness();
+  try {
+    for (const bad of ["😝", "😆", "😂"]) {
+      await assert.rejects(
+        () => h.agent.toolReaction({ emoji: bad, chat: "work", messageId: 310 }),
+        (e: any) => {
+          assert.match(e.message, new RegExp(`Реакция "${bad}" не поддерживается Telegram`));
+          assert.match(e.message, /Реакция.*Bot API/);
+          assert.match(e.message, /🤣/);
+          assert.match(e.message, /разрешённые реакции|Разрешённые реакции/);
+          return true;
+        },
+      );
+    }
+    assert.equal(h.reactions.length, 0, "invalid emoji must not call setReaction");
+    assert.equal(h.agent.agentReactionKeys.size, 0);
+    assert.equal(h.archive.read({ chatId: -100, limit: 100 }).length, 0);
+    // ❤️ / 🕊️ with variation selector normalize to canonical Bot API emojis
+    await h.agent.toolReaction({ emoji: "❤️", chat: "work", messageId: 311 });
+    await h.agent.toolReaction({ emoji: "🕊️", chat: "work", messageId: 312 });
+    assert.ok(h.reactions.some((r) => r.messageId === 311 && r.emoji === "❤"));
+    assert.ok(h.reactions.some((r) => r.messageId === 312 && r.emoji === "🕊"));
+    // ❤‍🔥 (ZWJ sequence) is allowed as well
+    await h.agent.toolReaction({ emoji: "❤‍🔥", chat: "work", messageId: 313 });
+    assert.ok(h.reactions.some((r) => r.messageId === 313 && r.emoji === "❤‍🔥"));
+    assert.equal(h.agent.agentReactionKeys.size, 3);
+
+    // regression: invalid emoji during an active turn must not leave 👀 stuck
+    await h.agent.handleMessage(h.msg(-100, 314, "стикер с реакцией"));
+    await assert.rejects(() => h.agent.toolReaction({ emoji: "😝", messageId: 314 }), /не поддерживается Telegram/);
+    assert.equal(h.agent.agentReactionKeys.has("-100:314"), false);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const seq = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 314).map((r) => r.emoji);
+    assert.deepEqual(seq, ["👀", ""]); // status eyes cleared normally
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("failed reaction does not take ownership: logs, errors, clears 👀 as usual on finish", async () => {
+  const h = makeHarness();
+  try {
+    const warns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warns.push(args.join(" "));
+    try {
+      await h.agent.handleMessage(h.msg(-100, 320, "мем с реакцией"));
+      // status 👀 succeeded; agent reaction is rejected by Telegram (false)
+      h.api.setReaction = async (chatId: number, messageId: number, emoji: string) => {
+        h.reactions.push({ chatId, messageId, emoji });
+        return emoji !== "🔥";
+      };
+      await assert.rejects(
+        () => h.agent.toolReaction({ emoji: "🔥", messageId: 320 }),
+        /Не удалось поставить реакцию 🔥 на сообщении 320 в work \(chat_id -100\).*setMessageReaction/,
+      );
+      assert.equal(h.agent.agentReactionKeys.has("-100:320"), false);
+      assert.equal(h.agent.currentReaction.get("-100:320"), "👀");
+      assert.equal(
+        h.archive.read({ chatId: -100, limit: 100 }).some((m) => m.direction === "reaction" && m.userName === "agent"),
+        false,
+      );
+      // finishTurn still clears the status reaction normally (not stuck on 👀)
+      await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+      const seq = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 320).map((r) => r.emoji);
+      assert.deepEqual(seq, ["👀", "🔥", ""]);
+      assert.ok(warns.some((w) => /reaction "🔥" was not applied on -100:320/.test(w)));
+    } finally {
+      console.warn = origWarn;
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("TelegramApi.setReaction returns bool and logs setMessageReaction failures", async () => {
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: any[]) => warnings.push(args.join(" "));
+  try {
+    const makeApi = (body: any) =>
+      new TelegramApi("https://api.telegram.org", "123:abc", (async () => ({
+        status: 200,
+        json: async () => body,
+      })) as any);
+    const bad = makeApi({ ok: false, error_code: 400, description: "Bad Request: REACTION_INVALID" });
+    assert.equal(await bad.setReaction(-100, 330, "😝"), false);
+    assert.ok(warnings.some((w) => /setMessageReaction failed for -100:330 \(😝\): setMessageReaction: 400 Bad Request: REACTION_INVALID/.test(w)));
+    const good = makeApi({ ok: true, result: true });
+    assert.equal(await good.setReaction(-100, 330, "🤣"), true);
+    assert.equal(await good.setReaction(-100, 330, ""), true);
+  } finally {
+    console.warn = origWarn;
   }
 });
