@@ -43,6 +43,49 @@ test("video_digest.py: synthetic clip -> frames + contact sheet + markdown diges
   }
 });
 
+test("video_digest.py: words_to_segments groups TinyASR words into timed phrases", () => {
+  const py = `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("vd", "${SCRIPT}")
+vd = importlib.util.module_from_spec(spec); spec.loader.exec_module(vd)
+g1 = [{"text":"And","start":0.48,"end":0.52},{"text":"so","start":0.8,"end":0.84},{"text":"my","start":1.12,"end":1.28},{"text":"fellow","start":1.28,"end":1.6},{"text":"Americans.","start":1.6,"end":2.2}]
+g2 = [{"text":"Ask","start":3.52,"end":3.8},{"text":"not","start":4.32,"end":4.36},{"text":"what","start":5.44,"end":5.48}]
+print(json.dumps(vd.words_to_segments([g1, g2]), ensure_ascii=False))
+`;
+  const r = spawnSync("python3", ["-c", py], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [
+    { start: 0.48, end: 2.2, text: "And so my fellow Americans." },
+    { start: 3.52, end: 5.48, text: "Ask not what" },
+  ]);
+});
+
+test("video_digest.py: --asr auto uses built TinyASR when available", () => {
+  const cli = join(ROOT, ".tools", "tinyasr", "tinyasr_cli");
+  const model = join(ROOT, ".tools", "tinyasr", "models", "en-ru-uk.tzf");
+  if (!existsSync(cli) || !existsSync(model)) {
+    return; // skip: TinyASR not built on this machine (run scripts/build_tinyasr.sh)
+  }
+  const dir = mkdtempSync(join(tmpdir(), "vdigest-asr-"));
+  try {
+    // tiny silent/tonal clip: proves backend selection and digest output (VAD may find no speech)
+    const clip = join(dir, "clip.wav");
+    const gen = spawnSync(
+      "ffmpeg",
+      ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-ar", "16000", "-ac", "1", clip],
+      { encoding: "utf8" },
+    );
+    assert.equal(gen.status, 0, gen.stderr);
+    const out = join(dir, "out");
+    const r = spawnSync("python3", [SCRIPT, clip, "--out", out, "--asr", "auto"], { encoding: "utf8", timeout: 120_000 });
+    assert.equal(r.status, 0, r.stderr);
+    const digest = readFileSync(join(out, "digest.md"), "utf8");
+    assert.match(digest, /- ASR: транскрипт: tinyasr en-ru-uk \(en/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("video_digest.py: URL metadata pre-check refuses too-long video before downloading", () => {
   const dir = mkdtempSync(join(tmpdir(), "vdigest-url-"));
   try {

@@ -140,16 +140,33 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 
 ```sh
 python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-frames 16]
-    [--scene-threshold 0.2] [--whisper-model base|small] [--no-whisper]
+    [--scene-threshold 0.2] [--asr auto|tinyasr|whisper|none]
+    [--tinyasr-lang en|ru|uk] [--tinyasr-threads 4] [--tinyasr-beam 4]
+    [--whisper-model base|small] [--whisper-lang auto] [--no-whisper]
     [--max-height 720] [--max-duration 900] [--max-size-mb 256]
 ```
 
 Скрипт (`ffprobe`/`ffmpeg`, Python stdlib) делает в `--out` (по умолчанию `<файл>.digest`):
 `digest.md` («таймкод — реплика — [кадр файл]»), кадры по сетке раз в N сек + по смене
-сцен (`frames/`), контактный лист `contact_sheet.jpg` (JPEG-сетка до 16 кадров) и при
-наличии `faster-whisper` в `.tools/venv` — транскрипт с таймкодами (CPU, модель `base` по
-умолчанию). Если whisper/сеть/ffmpeg недоступны — дайджест просто получается без
+сцен (`frames/`), контактный лист `contact_sheet.jpg` (JPEG-сетка до 16 кадров) и ASR с
+таймкодами. Если ASR/сеть/ffmpeg недоступны — дайджест просто получается без
 транскрипта/кадров.
+
+### ASR: TinyASR (по умолчанию) и faster-whisper
+
+- **TinyASR** (Rust/C, GPL-3.0-or-later, INT4-пак `en-ru-uk` ~33 МБ) — основной бэкенд:
+  `--asr auto` использует его, если собран (`.tools/tinyasr/`), иначе откатывается на
+  whisper. Бинарь и модели в репозиторий **не вендорятся** (`.tools/` в `.gitignore`);
+  сборка/скачивание — `bash scripts/build_tinyasr.sh` (source с GitHub + `cargo build
+  --release --features c-api`, CLI-обёртка, модели `en-ru-uk.tzf` + `silero_vad.onnx` +
+  `tinypar.tpar` с HF `TelegramMessenger/TinyASR`). Язык распознавания задаётся один:
+  `--tinyasr-lang en|ru|uk` (по умолчанию `en`). Пример: на 11-секундном JFK-клипе
+  (4 потока, CPU): tinyasr ≈0.31 с (0.52 с со всем запуском) vs faster-whisper base
+  ≈2.2 с (2.6 с с загрузкой); whisper чуть аккуратнее с пунктуацией/регистром, tinyasr
+  даёт word timestamps и быстрее в ~7 раз.
+- **faster-whisper** (`--asr whisper` / фолбэк `auto`): `.tools/venv`, модель `--whisper-model`
+  (base/small), CPU; при отсутствии ставится через pip (если нет сети — пропускается).
+- `--asr none` (или старый `--no-whisper`) — без транскрипта.
 
 Для ссылок (YouTube и т.п.) скрипт **сначала** делает метаданные-пре-чек без скачивания
 (`yt-dlp --simulate --dump-json`): если длительность > `--max-duration` (по умолчанию 15 мин)

@@ -31,6 +31,11 @@ TOOLS_DIR = REPO_ROOT / ".tools"
 VENV_DIR = TOOLS_DIR / "venv"
 VENV_PY = VENV_DIR / "bin" / "python"
 VENV_YTDLP = VENV_DIR / "bin" / "yt-dlp"
+TINYASR_DIR = TOOLS_DIR / "tinyasr"
+TINYASR_CLI = TINYASR_DIR / "tinyasr_cli"
+TINYASR_MODEL = TINYASR_DIR / "models" / "en-ru-uk.tzf"
+TINYASR_VAD = TINYASR_DIR / "models" / "silero_vad.onnx"
+TINYASR_PARA = TINYASR_DIR / "models" / "tinypar.tpar"
 MAX_BOT_MEDIA_BYTES = 20 * 1024 * 1024
 
 
@@ -374,7 +379,102 @@ json.dump({"language": getattr(info, "language", None), "segments": out}, open(o
 """
 
 
-def transcribe(audio_path: Path, out_dir: Path, model_name: str, lang: str) -> tuple[list[dict] | None, str]:
+def tinyasr_available() -> bool:
+    return TINYASR_CLI.exists() and TINYASR_MODEL.exists() and TINYASR_VAD.exists()
+
+
+def words_to_segments(word_groups: list[list[dict]]) -> list[dict]:
+    """Group TinyASR word-level results (JSON arrays of {text,start,end}) into timeline segments."""
+    words: list[dict] = []
+    for group in word_groups:
+        for w in group or []:
+            text = str(w.get("text", "")).strip()
+            if not text:
+                continue
+            words.append({"text": text, "start": float(w.get("start", 0) or 0), "end": float(w.get("end", 0) or 0)})
+    segs: list[dict] = []
+    cur: list[dict] = []
+    for w in words:
+        if cur:
+            gap = w["start"] - cur[-1]["end"]
+            if gap > 1.2:
+                segs.append(_join_words(cur))
+                cur = []
+        cur.append(w)
+        if re.search(r"[.!?…]$", w["text"]):
+            segs.append(_join_words(cur))
+            cur = []
+    if cur:
+        segs.append(_join_words(cur))
+    return [s for s in segs if s["text"]]
+
+
+def _join_words(ws: list[dict]) -> dict:
+    txt = ""
+    for w in ws:
+        t = w["text"]
+        if not txt:
+            txt = t
+        elif re.match(r"^[,.;:!?…)\]}]", t):
+            txt += t
+        else:
+            txt += " " + t
+    return {"start": ws[0]["start"], "end": ws[-1]["end"], "text": txt.strip()}
+
+
+def transcribe_tinyasr(
+    audio_path: Path, out_dir: Path, lang: str, threads: int, beam: int
+) -> tuple[list[dict] | None, str]:
+    if not tinyasr_available():
+        return None, "tinyasr не собран (запусти scripts/build_tinyasr.sh)"
+    raw = out_dir / "_tinyasr.f32"
+    try:
+        dec = run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(audio_path),
+             "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", str(raw)],
+            timeout=180,
+        )
+        if dec.returncode != 0 or not raw.exists():
+            return None, f"tinyasr пропущен: ffmpeg decode failed: {(dec.stderr or '')[:150]}"
+        cmd = [
+            str(TINYASR_CLI), "--model", str(TINYASR_MODEL), "--vad", str(TINYASR_VAD),
+            "--lang", lang, "--beam", str(beam), "--threads", str(max(1, threads)), "--pcm", str(raw),
+        ]
+        if TINYASR_PARA.exists():
+            cmd += ["--para", str(TINYASR_PARA)]
+        t0 = time.time()
+        r = run(cmd, timeout=900)
+        dt = time.time() - t0
+    except subprocess.TimeoutExpired:
+        return None, "tinyasr пропущен: таймаут распознавания"
+    except Exception as e:
+        return None, f"tinyasr пропущен: {e}"
+    finally:
+        try:
+            raw.unlink()
+        except Exception:
+            pass
+    if r.returncode != 0:
+        tail = (r.stderr or "").strip().splitlines()
+        return None, f"tinyasr пропущен: {tail[-1][:200] if tail else 'код ' + str(r.returncode)}"
+    groups: list[list[dict]] = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            val = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(val, list):
+            groups.append(val)
+        elif isinstance(val, dict):
+            groups.append([val])
+    segs = words_to_segments(groups)
+    return segs, f"транскрипт: tinyasr en-ru-uk ({lang}, beam {beam}, {dt:.2f} с)"
+
+
+def transcribe_whisper(audio_path: Path, out_dir: Path, model_name: str, lang: str) -> tuple[list[dict] | None, str]:
     if not ensure_venv():
         return None, "whisper пропущен: не удалось создать .tools/venv"
     if not has_module("faster_whisper"):
@@ -384,10 +484,12 @@ def transcribe(audio_path: Path, out_dir: Path, model_name: str, lang: str) -> t
     result = out_dir / "_whisper_result.json"
     helper.write_text(WHISPER_HELPER, encoding="utf-8")
     try:
+        t0 = time.time()
         r = run(
             [str(VENV_PY), str(helper), str(audio_path), str(result), model_name, lang],
             timeout=900,
         )
+        dt = time.time() - t0
     except subprocess.TimeoutExpired:
         return None, "whisper пропущен: таймаут модели/транскрипции"
     except Exception as e:
@@ -400,7 +502,7 @@ def transcribe(audio_path: Path, out_dir: Path, model_name: str, lang: str) -> t
             tail = err[-1][:200] if err else f"код {r.returncode}"
             return None, f"whisper пропущен: {tail}"
         data = json.loads(result.read_text(encoding="utf-8"))
-        return data.get("segments", []), f"транскрипт: faster-whisper {model_name} (язык: {data.get('language') or '?'})"
+        return data.get("segments", []), f"транскрипт: faster-whisper {model_name} (язык: {data.get('language') or '?'}, {dt:.2f} с)"
     except Exception as e:
         return None, f"whisper пропущен: {e}"
     finally:
@@ -428,9 +530,14 @@ def main() -> int:
     ap.add_argument("--max-height", type=int, default=720, help="yt-dlp max height (default 720)")
     ap.add_argument("--max-duration", type=int, default=900, help="max duration seconds for URL input (default 900 = 15 min)")
     ap.add_argument("--max-size-mb", type=float, default=256.0, help="max approximate size MB for URL input (default 256)")
+    ap.add_argument("--asr", choices=["auto", "tinyasr", "whisper", "none"], default="auto",
+                    help="ASR backend: auto (tinyasr if built, else whisper), tinyasr, whisper, none (default auto)")
     ap.add_argument("--whisper-model", default="base", help="faster-whisper model: base/small/... (default base)")
-    ap.add_argument("--whisper-lang", default="auto", help="language or auto (default auto)")
-    ap.add_argument("--no-whisper", action="store_true", help="skip transcription")
+    ap.add_argument("--whisper-lang", default="auto", help="whisper language or auto (default auto)")
+    ap.add_argument("--tinyasr-lang", default="en", help="tinyasr language: en|ru|uk (default en)")
+    ap.add_argument("--tinyasr-threads", type=int, default=min(4, os.cpu_count() or 1), help="tinyasr threads (default min(4, cpu))")
+    ap.add_argument("--tinyasr-beam", type=int, default=4, help="tinyasr beam width (default 4, 1=greedy)")
+    ap.add_argument("--no-whisper", action="store_true", help="backward-compatible alias for --asr none")
     ap.add_argument("--no-install", action="store_true", help="never pip-install missing tools")
     args = ap.parse_args()
 
@@ -495,11 +602,23 @@ def main() -> int:
     has_contact = build_contact_sheet(out_dir, frames, contact) if frames else False
 
     segments: list[dict] | None = None
-    whisper_note = "whisper отключён (--no-whisper)"
-    if astream and not args.no_whisper:
-        segments, whisper_note = transcribe(media, out_dir, args.whisper_model, args.whisper_lang)
-    elif not astream:
-        whisper_note = "аудиодорожки нет"
+    asr_note = "ASR отключён"
+    asr_mode = "none" if args.no_whisper else args.asr
+    if not astream:
+        asr_note = "аудиодорожки нет"
+    elif asr_mode == "none":
+        asr_note = "ASR отключён (--asr none / --no-whisper)"
+    elif asr_mode == "auto":
+        if tinyasr_available():
+            segments, asr_note = transcribe_tinyasr(media, out_dir, args.tinyasr_lang, args.tinyasr_threads, args.tinyasr_beam)
+            if segments is None:
+                segments, asr_note = transcribe_whisper(media, out_dir, args.whisper_model, args.whisper_lang)
+        else:
+            segments, asr_note = transcribe_whisper(media, out_dir, args.whisper_model, args.whisper_lang)
+    elif asr_mode == "tinyasr":
+        segments, asr_note = transcribe_tinyasr(media, out_dir, args.tinyasr_lang, args.tinyasr_threads, args.tinyasr_beam)
+    else:
+        segments, asr_note = transcribe_whisper(media, out_dir, args.whisper_model, args.whisper_lang)
 
     lines: list[str] = []
     lines.append("# Видео-дайджест")
@@ -520,7 +639,7 @@ def main() -> int:
         )
     if astream:
         lines.append(f"- Аудио: {astream.get('codec_name', '?')}, {astream.get('channels', '?')} канал(ов)")
-    lines.append(f"- Whisper: {whisper_note}")
+    lines.append(f"- ASR: {asr_note}")
     if has_contact:
         lines.append(f"- Контактный лист: `contact_sheet.jpg` (кадров: {len(frames)})")
         lines.append("")
