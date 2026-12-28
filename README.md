@@ -39,6 +39,12 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
     (≤50 МБ) из локального файла;
   - `telegram_pass()` — осознанно промолчать (`✍` по умолчанию: `passReactionEmoji` или
     `reactions.pass`, с автоснятием по `passReactionTtlMs`);
+  - `telegram_typing({to?, chat?, thread?, action?, durationMs?})` — вручную показать Telegram
+    chat action (по умолчанию `typing…`) в чате; агент вызывает его, когда начинает готовить ответ.
+    Telegram гасит action через ~5 с; `durationMs` (1000–300000 мс, меньшее значение поднимается до 1000)
+    продлевает его переотправкой, пока в этот чат/топик не уйдёт сообщение или не выйдет время
+    (по умолчанию 0 — один раз). `action` — из списка Bot API (`typing`, `upload_photo`,
+    `upload_video`, …), неизвестное значение отклоняется;
   - `telegram_chats()`, `telegram_history({chat?, before?, limit?, from?, since?, until?, sort?, thread?})`,
     `telegram_search({query, chat?, limit?, from?, since?, until?, sort?, thread?})` — чаты и архив
     переписки (JSONL, `<project>/.tg-agent/archive.jsonl`). Фильтры: `from` (автор — имя,
@@ -163,8 +169,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   `reaction` с `userName: "agent"` только при успехе), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
   `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
   (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
-  (`agent edited: …`, `agent deleted`); typing-индикатор (`sendChatAction typing`) выключен по умолчанию; включается
-  `typingIndicator: true` (тогда обновляется каждые `typingIntervalMs`, 4 с); в группах/топиках `message_thread_id` сохраняется и для ошибок/прерываний.
+  (`agent edited: …`, `agent deleted`); авто-typing-индикатор (`sendChatAction typing` на каждом ходе) выключен по умолчанию; включается
+  `typingIndicator: true` (тогда обновляется каждые `typingIntervalMs`, 4 с); вручную — `telegram_typing`; в группах/топиках `message_thread_id` сохраняется и для ошибок/прерываний.
 - **Markdown**: `**bold**`, `*italic*`, `` `code` ``, блоки кода, ссылки, заголовки,
   `~~strike~~`, `||spoiler||` → `<tg-spoiler>`, цитаты `> ` → `<blockquote>`, таблицы →
   выровненный `<pre>` (таблиц в Telegram HTML нет).

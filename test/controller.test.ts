@@ -1145,6 +1145,80 @@ test("typing indicator is off by default (no sendChatAction typing)", async () =
   }
 });
 
+test("telegram_typing tool sends chat action manually and refreshes with durationMs", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 81, "привет", { message_thread_id: 5 }));
+    h.agent.cfg.typingIntervalMs = 1000;
+    const res = await h.agent.toolTyping({ to: "origin", thread: 5, durationMs: 1500 });
+    assert.match(res, /Chat action typing/);
+    assert.match(res, /продлевается/);
+    await new Promise((r) => setTimeout(r, 1250));
+    const calls = h.chatActions.filter((a) => a.action === "typing" && a.chatId === -100);
+    assert.ok(calls.length >= 2, `manual typing calls=${calls.length}`);
+    assert.ok(calls.every((c) => c.threadId === 5));
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal((h.agent as any).manualTyping.size, 0);
+    await assert.rejects(() => h.agent.toolTyping({ action: "dance" }), /action: поддерживаются/);
+    const single = await h.agent.toolTyping({});
+    assert.match(single, /отправлен/);
+    assert.doesNotMatch(single, /продлевается/);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("telegram_typing: action allowlist, clamp, thread, origin fallback, send/stop cleanup", async () => {
+  const h = makeHarness();
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  try {
+    // origin without an active turn resolves to an approved chat; duration 120 clamps to 1000 ms
+    const resNoTurn = await h.agent.toolTyping({ action: "upload_photo", durationMs: 120 });
+    assert.match(resNoTurn, /upload_photo/);
+    assert.match(resNoTurn, /продлевается 1 с/);
+    const first = h.chatActions[h.chatActions.length - 1];
+    assert.equal(first.action, "upload_photo");
+    assert.equal(first.threadId, undefined);
+    assert.equal((h.agent as any).manualTyping.size, 1);
+    // deadline timer cleans the entry even when the refresh interval (4000 ms) never fires
+    await sleep(1150);
+    assert.equal((h.agent as any).manualTyping.size, 0);
+    const callsAfterDeadline = h.chatActions.length;
+
+    // upper clamp: 999999 -> 300000 ms
+    const maxRes = await h.agent.toolTyping({ to: "work", thread: 7, durationMs: 999999 });
+    assert.match(maxRes, /продлевается 300 с/);
+    assert.equal(h.chatActions[h.chatActions.length - 1].threadId, 7);
+    // same key replaces the previous timers instead of stacking them
+    await h.agent.toolTyping({ to: "work", thread: 7, durationMs: 2000 });
+    assert.equal((h.agent as any).manualTyping.size, 1);
+
+    // message to another topic does not clear topic 7; message to topic 7 does
+    await h.agent.toolSend({ to: "work", thread: 8, text: "other topic" });
+    assert.equal((h.agent as any).manualTyping.size, 1);
+    await h.agent.toolSend({ to: "work", thread: 7, text: "answer" });
+    assert.equal((h.agent as any).manualTyping.size, 0);
+    assert.equal(h.chatActions.length, callsAfterDeadline + 2);
+
+    // invalid actions are rejected
+    await assert.rejects(() => h.agent.toolTyping({ to: "work", action: "sendMessage" }), /action: поддерживаются/);
+
+    // stop() clears keep-alive timers so no further chat actions are sent
+    await h.agent.toolTyping({ to: "work", thread: 9, durationMs: 30000 });
+    assert.equal((h.agent as any).manualTyping.size, 1);
+    await h.agent.stop();
+    assert.equal((h.agent as any).manualTyping.size, 0);
+    const before = h.chatActions.length;
+    await sleep(60);
+    assert.equal(h.chatActions.length, before);
+    await assert.rejects(() => h.agent.toolTyping({ to: "work" }), /остановлен/);
+  } finally {
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
 test("typing indicator refreshes during long turn and stops on finish", async () => {
   const h = makeHarness();
   try {

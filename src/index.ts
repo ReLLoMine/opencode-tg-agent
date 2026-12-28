@@ -3,7 +3,7 @@ import { loadConfig } from "./config.ts";
 import { TelegramApi } from "./telegram.ts";
 import { MessageArchive } from "./archive.ts";
 import { TgAgent } from "./controller.ts";
-import { ALLOWED_REACTION_EMOJIS } from "./pure.ts";
+import { ALLOWED_REACTION_EMOJIS, CHAT_ACTIONS } from "./pure.ts";
 
 /**
  * OpenCode V2 server plugin.
@@ -371,6 +371,28 @@ export default Plugin.define({
         },
         options: { namespace: "telegram", codemode: true },
         execute: async (input: any) => ({ content: await agent.toolAsk(input ?? {}) }),
+      });
+
+      editor.add({
+        name: "typing",
+        description:
+          "Manually show Telegram chat action (default 'typing…') in an approved chat — call it when you start preparing " +
+          "an answer. Telegram clears the action after ~5 s; pass durationMs to keep refreshing it until the duration ends " +
+          `or a message is sent to the chat (max 300000; default 0 = single send). Actions: ${CHAT_ACTIONS.join(", ")}. ` +
+          'Default chat: origin; optional forum thread.',
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: 'Target: "origin", alias, or numeric chat_id (default origin)' },
+            chat: { type: "string", description: "Alias for to" },
+            thread: { type: "number", description: "Optional forum topic (message_thread_id)" },
+            action: { type: "string", description: "Chat action (default typing)" },
+            durationMs: { type: "number", description: "Keep refreshing the action for this many ms (clamped 1000..300000; default 0 = single send)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "telegram", codemode: true },
+        execute: async (input: any) => ({ content: await agent.toolTyping(input ?? {}) }),
       });
 
       editor.add({

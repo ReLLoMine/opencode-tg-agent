@@ -16,6 +16,7 @@ import {
 import {
   ALLOWED_REACTION_EMOJIS,
   API_RESULT_MAX_CHARS,
+  CHAT_ACTIONS,
   BOT_COMMANDS,
   HELP_TEXT_MD,
   PLUGIN_VERSION,
@@ -232,6 +233,11 @@ export class TgAgent {
     { path: string; ext: string; framePath?: string; kind: "static" | "animated" | "video" }
   >();
   private reactionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; token: number }>();
+  /** Manually requested chat actions (telegram_typing): keep-alive timers keyed "chatId:threadId:action". */
+  private manualTyping = new Map<
+    string,
+    { interval: ReturnType<typeof setInterval>; deadline: ReturnType<typeof setTimeout> }
+  >();
   private currentReaction = new Map<string, string>();
   private agentReactionKeys = new Set<string>();
   private reactionToken = 0;
@@ -350,6 +356,11 @@ export class TgAgent {
     this.messageDebounce.clear();
     for (const r of this.reactionTimers.values()) clearTimeout(r.timer);
     this.reactionTimers.clear();
+    for (const t of this.manualTyping.values()) {
+      clearInterval(t.interval);
+      clearTimeout(t.deadline);
+    }
+    this.manualTyping.clear();
     const askJobs: Array<Promise<unknown>> = [];
     for (const ask of this.pendingAsks.values()) {
       if (ask.timer) clearTimeout(ask.timer);
@@ -2342,6 +2353,7 @@ export class TgAgent {
         );
         effectiveChatId = res.chatId;
         const sent = res.result;
+        this.clearManualTyping(effectiveChatId, opts.threadId);
         this.appendOutbound(effectiveChatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
         return { messageId: sent.message_id, chatId: effectiveChatId };
       } catch (e) {
@@ -2358,6 +2370,7 @@ export class TgAgent {
     );
     effectiveChatId = res.chatId;
     const sent = res.result;
+    this.clearManualTyping(effectiveChatId, opts.threadId);
     this.appendOutbound(effectiveChatId, sent.message_id, raw, { threadId: opts.threadId, replyTo: opts.replyTo });
     return { messageId: sent.message_id, chatId: effectiveChatId };
   }
@@ -2648,6 +2661,7 @@ export class TgAgent {
           );
           t.chatId = sentRes.chatId;
           const sent = sentRes.result;
+          this.clearManualTyping(t.chatId, threadId);
           sent.forEach((msg: any, i: number) => {
             this.appendOutbound(t.chatId, msg.message_id, i === 0 && caption ? caption : `[file ${items[i]?.filename ?? ""}]`, {
               mediaPath: items[i]?.path,
@@ -2687,6 +2701,7 @@ export class TgAgent {
         );
         t.chatId = sentRes.chatId;
         const sent = sentRes.result;
+        this.clearManualTyping(t.chatId, threadId);
         this.appendOutbound(t.chatId, sent.message_id, isSticker ? `[sticker ${name}]` : caption ?? `[file ${name}]`, {
           mediaPath: path,
           threadId,
@@ -3018,6 +3033,7 @@ export class TgAgent {
         );
         t.chatId = sentRes.chatId;
         const sent = sentRes.result;
+        this.clearManualTyping(t.chatId, threadId);
         this.appendOutbound(t.chatId, sent.message_id, `[${label}]`, { threadId, replyTo: input?.replyTo });
         if (turn) turn.sent.push({ chatId: t.chatId, text: `[${label}]` });
         results.push(`${t.alias} (chat_id ${t.chatId}) message_id=${sent.message_id}`);
@@ -3251,6 +3267,7 @@ export class TgAgent {
       );
     }
     const sent = sentRes.result;
+    this.clearManualTyping(dest.chatId, threadId);
     const srcTarget = this.archive.window({ chatId: source.chatId, messageId, before: 0, after: 0 }).target;
     const srcText = (srcTarget?.text ?? "").trim();
     const archiveText = `[forward ${source.alias} #${messageId}]${srcText ? ` ${srcText}` : ""}`;
@@ -3344,6 +3361,7 @@ export class TgAgent {
     }
     target.chatId = sentRes.chatId;
     ask.chatId = sentRes.chatId;
+    this.clearManualTyping(ask.chatId, threadId);
     ask.messageId = sentRes.result.message_id;
     this.appendOutbound(ask.chatId, ask.messageId, rawText, { threadId, event: "ask" });
     const turn = this.activeTurn();
@@ -3364,6 +3382,66 @@ export class TgAgent {
       void this.finishAsk(ask, timeoutSummary, "timeout");
     }, timeoutMs);
     return resultPromise;
+  }
+
+  private clearManualTypingKey(key: string): void {
+    const entry = this.manualTyping.get(key);
+    if (!entry) return;
+    clearInterval(entry.interval);
+    clearTimeout(entry.deadline);
+    this.manualTyping.delete(key);
+  }
+
+  private clearManualTyping(chatId: number, threadId?: number): void {
+    const prefix = threadId ? `${chatId}:${threadId}:` : `${chatId}:`;
+    for (const key of [...this.manualTyping.keys()]) {
+      if (key.startsWith(prefix)) this.clearManualTypingKey(key);
+    }
+  }
+
+  /** Manually send a Telegram chat action (typing…) and optionally keep it refreshed. */
+  async toolTyping(input: {
+    chat?: string;
+    to?: string;
+    thread?: number;
+    action?: string;
+    durationMs?: number;
+  }): Promise<string> {
+    if (this.stopped) throw new Error("Плагин остановлен — chat action не отправлен.");
+    await this.refreshState();
+    const target = this.resolveHistoryChat(input?.to ?? input?.chat);
+    const rawThread = Number(input?.thread);
+    const threadId = Number.isFinite(rawThread) && rawThread > 0 ? Math.floor(rawThread) : undefined;
+    const action = String(input?.action ?? "typing").trim() || "typing";
+    if (!(CHAT_ACTIONS as readonly string[]).includes(action)) {
+      throw new Error(`action: поддерживаются ${CHAT_ACTIONS.join(", ")}`);
+    }
+    const rawDuration = Number(input?.durationMs);
+    const durationMs =
+      Number.isFinite(rawDuration) && rawDuration > 0 ? Math.min(300_000, Math.max(1_000, Math.round(rawDuration))) : 0;
+    const key = `${target.chatId}:${threadId ?? 0}:${action}`;
+    this.clearManualTypingKey(key);
+    await this.api.sendChatAction(target.chatId, action, threadId);
+    if (durationMs > 0) {
+      const period = Math.min(4_000, Math.max(1_000, this.cfg.typingIntervalMs || 4_000));
+      const deadlineMs = Date.now() + durationMs;
+      const interval = setInterval(() => {
+        if (!this.manualTyping.has(key)) return;
+        if (Date.now() >= deadlineMs) {
+          this.clearManualTypingKey(key);
+          return;
+        }
+        void this.api.sendChatAction(target.chatId, action, threadId);
+      }, period);
+      const deadline = setTimeout(() => this.clearManualTypingKey(key), durationMs);
+      interval.unref?.();
+      deadline.unref?.();
+      this.manualTyping.set(key, { interval, deadline });
+    }
+    const where = `в ${target.alias}${threadId ? ` (topic ${threadId})` : ""}`;
+    return durationMs > 0
+      ? `Chat action ${action} отправлен ${where}; продлевается ${Math.round(durationMs / 1000)} с.`
+      : `Chat action ${action} отправлен ${where}.`;
   }
 
   toolPass(): string {
