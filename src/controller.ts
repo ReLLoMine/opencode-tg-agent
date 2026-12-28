@@ -748,7 +748,7 @@ export class TgAgent {
     switch (type) {
       case "session.execution.started": {
         const turn = this.turns.get(String(d.sessionID ?? ""));
-        if (turn) void this.api.sendChatAction(turn.origin.chatId, "typing", turn.origin.threadId);
+        if (turn && this.cfg.typingIndicator) void this.api.sendChatAction(turn.origin.chatId, "typing", turn.origin.threadId);
         return;
       }
       case "session.execution.succeeded": {
@@ -1983,6 +1983,7 @@ export class TgAgent {
   /** Telegram "typing…" expires after ~5s: refresh it while a turn is running. */
   private startTyping(turn: Turn): void {
     this.stopTyping(turn);
+    if (!this.cfg.typingIndicator) return;
     const chatId = turn.origin.chatId;
     const threadId = turn.origin.threadId;
     turn.typingChatId = chatId;
@@ -2488,7 +2489,7 @@ export class TgAgent {
         `namespace=${this.cfg.namespace || "—"}, reactions=${this.cfg.reactions.working}/${this.cfg.reactions.queued}/${this.cfg.reactions.error}, ` +
         `passReaction=${this.cfg.passReactionEmoji} (${this.cfg.passReactionTtlMs}ms), ` +
         `keepAlive=${Math.round(this.cfg.keepAliveMs / 60_000)}мин, archiveMax=${this.cfg.archiveMaxBytes || "off"}, ` +
-        `retentionDays=${this.cfg.archiveRetentionDays || "off"}, typing=${this.cfg.typingIntervalMs}ms, ` +
+        `retentionDays=${this.cfg.archiveRetentionDays || "off"}, typing=${this.cfg.typingIndicator ? `${this.cfg.typingIntervalMs}ms` : "off"}, ` +
         `ownerChatId=${this.cfg.ownerChatId ?? "—"}, sessionTitle=${JSON.stringify(this.cfg.sessionTitle)}`,
     );
     return lines.join("\n");

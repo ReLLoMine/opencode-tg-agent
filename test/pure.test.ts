@@ -878,6 +878,10 @@ test("loadConfig validates nullable/empty numeric options and clamps typingInter
     assert.equal(cfg.messageDebounceMs, 1500);
     assert.equal(cfg.ownerChatId, undefined);
     assert.equal(cfg.typingIntervalMs, 1000);
+    assert.equal(cfg.typingIndicator, false);
+    assert.equal(loadConfig({ tokenFile, typingIndicator: true }, dir).typingIndicator, true);
+    assert.equal(loadConfig({ tokenFile, typingIndicator: "on" }, dir).typingIndicator, true);
+    assert.equal(loadConfig({ tokenFile, typingIndicator: false }, dir).typingIndicator, false);
     assert.equal("editIntervalMs" in cfg, false);
     assert.deepEqual(loadConfig({ tokenFile, chatIDs: [null, "", 0, " 5 "] }, dir).chatIDs, [5]);
     assert.equal(loadConfig({ tokenFile, messageDebounceMs: "" }, dir).messageDebounceMs, 1500);

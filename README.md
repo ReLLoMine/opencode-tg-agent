@@ -163,8 +163,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   `reaction` с `userName: "agent"` только при успехе), `telegram_pass`; `telegram_edit`/`telegram_delete` пишут в архив события
   `direction: "edit"` (chatId, messageId, новый текст, ts) и `direction: "delete"`
   (chatId, messageId, ts) — видны в `telegram_history`/`telegram_search`
-  (`agent edited: …`, `agent deleted`); typing-индикатор обновляется каждые `typingIntervalMs` (4 с) на длинных
-  ходах; в группах/топиках `message_thread_id` сохраняется и для ошибок/прерываний.
+  (`agent edited: …`, `agent deleted`); typing-индикатор (`sendChatAction typing`) выключен по умолчанию; включается
+  `typingIndicator: true` (тогда обновляется каждые `typingIntervalMs`, 4 с); в группах/топиках `message_thread_id` сохраняется и для ошибок/прерываний.
 - **Markdown**: `**bold**`, `*italic*`, `` `code` ``, блоки кода, ссылки, заголовки,
   `~~strike~~`, `||spoiler||` → `<tg-spoiler>`, цитаты `> ` → `<blockquote>`, таблицы →
   выровненный `<pre>` (таблиц в Telegram HTML нет).
@@ -298,7 +298,8 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `namespace` | — | префикс KV-ключей и подкаталога архива `.tg-agent/<namespace>/` (несколько инстансов/ботов) |
 | `archiveMaxBytes` | 0 | макс. размер архива в байтах (0 — без лимита), старые записи вытесняются |
 | `archiveRetentionDays` | 0 | хранить архив N дней (0 — без ограничения) |
-| `typingIntervalMs` | 4000 | период обновления `typing…` на длинных ходах (мин. 1000) |
+| `typingIndicator` | `false` | слать `typing…` в чат, пока длится ход (вкл.: `true`) |
+| `typingIntervalMs` | 4000 | период обновления `typing…` на длинных ходах, если `typingIndicator` включён (мин. 1000) |
 
 ## Настройка промпта
 

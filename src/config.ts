@@ -32,6 +32,8 @@ export interface AgentConfig {
   namespace: string;
   archiveMaxBytes: number;
   archiveRetentionDays: number;
+  /** Send/refresh Telegram "typing…" chat action while a turn runs (default false: opt-in). */
+  typingIndicator: boolean;
   typingIntervalMs: number;
 }
 
@@ -224,6 +226,9 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     namespace,
     archiveMaxBytes: Number(opts.archiveMaxBytes) > 0 ? Number(opts.archiveMaxBytes) : 0,
     archiveRetentionDays: Number(opts.archiveRetentionDays) > 0 ? Number(opts.archiveRetentionDays) : 0,
+    typingIndicator:
+      opts.typingIndicator === true ||
+      (typeof opts.typingIndicator === "string" && ["1", "true", "yes", "on"].includes(opts.typingIndicator.trim().toLowerCase())),
     typingIntervalMs: (() => {
       const n = Number(opts.typingIntervalMs);
       if (!Number.isFinite(n) || n <= 0) return 4_000;

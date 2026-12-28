@@ -32,6 +32,7 @@ function makeHarness() {
     namespace: "",
     archiveMaxBytes: 0,
     archiveRetentionDays: 0,
+    typingIndicator: false,
     typingIntervalMs: 4000,
   };
   const sent: Array<{ chatId: number; text: string; opts: any; messageId: number }> = [];
@@ -1131,9 +1132,23 @@ test("forum topics: outbound replies carry message_thread_id; history filters by
   }
 });
 
+test("typing indicator is off by default (no sendChatAction typing)", async () => {
+  const h = makeHarness();
+  try {
+    await h.agent.handleMessage(h.msg(-100, 79, "без typing", { message_thread_id: 5 }));
+    assert.equal(h.agent.activeTurn()?.typingTimer, undefined);
+    await h.agent.handleEvent({ type: "session.execution.started", data: { sessionID: "s1" } });
+    assert.equal(h.chatActions.filter((a) => a.action === "typing").length, 0);
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("typing indicator refreshes during long turn and stops on finish", async () => {
   const h = makeHarness();
   try {
+    h.agent.cfg.typingIndicator = true;
     h.agent.cfg.typingIntervalMs = 1000;
     await h.agent.handleMessage(h.msg(-100, 80, "долгая задача", { message_thread_id: 5 }));
     const turn = h.agent.activeTurn();
