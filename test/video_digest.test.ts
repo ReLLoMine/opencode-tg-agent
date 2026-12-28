@@ -62,8 +62,9 @@ print(json.dumps(vd.words_to_segments([g1, g2]), ensure_ascii=False))
 });
 
 test("video_digest.py: --asr auto uses built TinyASR when available", () => {
-  const cli = join(ROOT, ".tools", "tinyasr", process.platform === "win32" ? "tinyasr_cli.exe" : "tinyasr_cli");
-  const model = join(ROOT, ".tools", "tinyasr", "models", "en-ru-uk.tzf");
+  const toolsRoot = process.env.MEDIA_TOOLS_DIR || join(ROOT, ".tools");
+  const cli = join(toolsRoot, "tinyasr", process.platform === "win32" ? "tinyasr_cli.exe" : "tinyasr_cli");
+  const model = join(toolsRoot, "tinyasr", "models", "en-ru-uk.tzf");
   if (!existsSync(cli) || !existsSync(model)) {
     return; // skip: TinyASR not built on this machine (run scripts/build_tinyasr.sh)
   }

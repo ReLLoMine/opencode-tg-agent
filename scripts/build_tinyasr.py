@@ -20,12 +20,12 @@ import sys
 import urllib.request
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-T = REPO_ROOT / ".tools" / "tinyasr"
-SRC = T / "repo"
-MODELS = T / "models"
 IS_WIN = os.name == "nt"
 CLI_NAME = "tinyasr_cli.exe" if IS_WIN else "tinyasr_cli"
+TOOLS_ROOT = Path(os.environ.get("MEDIA_TOOLS_DIR") or (Path.cwd() / ".tools")).expanduser().resolve()
+T = TOOLS_ROOT / "tinyasr"
+SRC = T / "repo"
+MODELS = T / "models"
 CLI = T / CLI_NAME
 HF_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
 
@@ -176,7 +176,15 @@ def main() -> None:
     ap.add_argument("--ref", default=os.environ.get("TINYASR_REF", "main"))
     ap.add_argument("--force-src", action="store_true")
     ap.add_argument("--force-build", action="store_true")
+    ap.add_argument("--tools-dir", default="", help="Directory for .tools (default: $MEDIA_TOOLS_DIR or ./.tools)")
     args = ap.parse_args()
+
+    if args.tools_dir:
+        global T, SRC, MODELS, CLI
+        T = Path(args.tools_dir).expanduser().resolve() / "tinyasr"
+        SRC = T / "repo"
+        MODELS = T / "models"
+        CLI = T / CLI_NAME
 
     T.mkdir(parents=True, exist_ok=True)
     MODELS.mkdir(parents=True, exist_ok=True)

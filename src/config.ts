@@ -10,6 +10,7 @@ export interface AgentConfig {
   agent?: string;
   sessionTitle: string;
   archiveFile: string;
+  mediaDir: string;
   keepAliveMs: number;
   startupGraceMs: number;
   editIntervalMs: number;
@@ -79,6 +80,10 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     agent: typeof opts.agent === "string" && opts.agent ? opts.agent : undefined,
     sessionTitle: typeof opts.sessionTitle === "string" && opts.sessionTitle ? opts.sessionTitle : "Telegram Agent",
     archiveFile: typeof opts.archiveFile === "string" && opts.archiveFile ? absPath(opts.archiveFile, locationDir) : archiveDefault,
+    mediaDir:
+      typeof opts.mediaDir === "string" && opts.mediaDir
+        ? absPath(opts.mediaDir, locationDir)
+        : join(locationDir, ".media", "telegram"),
     keepAliveMs: Number(opts.keepAliveMs) > 0 ? Number(opts.keepAliveMs) : 45 * 60_000,
     startupGraceMs: Number(opts.startupGraceMs) >= 0 ? Number(opts.startupGraceMs) : 5_000,
     editIntervalMs: Number(opts.editIntervalMs) > 0 ? Number(opts.editIntervalMs) : 1_200,

@@ -1,3 +1,5 @@
+import { isAbsolute, join } from "node:path";
+
 export interface DigestInput {
   source?: string;
   out?: string;
@@ -16,6 +18,46 @@ export interface DigestInput {
 export function defaultPython(platform: string = process.platform, env: NodeJS.ProcessEnv = process.env): string {
   if (env.MEDIA_PYTHON && env.MEDIA_PYTHON.trim()) return env.MEDIA_PYTHON.trim();
   return platform === "win32" ? "python" : "python3";
+}
+
+/** Default digest output directory inside the current OpenCode project: <project>/<outRoot>/<slug>-<timestamp>. */
+export function defaultOutDir(
+  projectDir: string,
+  source: string,
+  outRoot = ".media/digests",
+  now: number = Date.now(),
+): string {
+  let name = "";
+  const src = String(source ?? "").trim();
+  if (/^https?:\/\//i.test(src)) {
+    try {
+      const u = new URL(src);
+      name = (u.pathname.split("/").filter(Boolean).pop() || u.hostname).replace(/\.[a-z0-9]{1,8}$/i, "");
+    } catch {
+      name = "url";
+    }
+  } else {
+    name = src.split(/[\\/]/).pop() || "media";
+    name = name.replace(/\.[a-z0-9]{1,8}$/i, "");
+  }
+  const slug = (name || "media").toLowerCase().replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "media";
+  const d = new Date(now);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return join(projectDir, outRoot, `${slug}-${stamp}`);
+}
+
+/** Resolve an option path against the project dir (absolute stays absolute, ~ expanded to home). */
+export function resolveProjectPath(
+  projectDir: string,
+  p: string,
+  home: string = process.env.HOME || process.env.USERPROFILE || "~",
+): string {
+  let v = String(p ?? "").trim();
+  if (v === "~") v = home;
+  else if (v.startsWith("~/") || v.startsWith("~\\")) v = join(home, v.slice(2));
+  if (isAbsolute(v)) return v;
+  return join(projectDir, v);
 }
 
 /** Build child_process argv for scripts/video_digest.py (no shell, cross-platform). */

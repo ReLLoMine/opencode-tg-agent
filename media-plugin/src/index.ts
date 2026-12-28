@@ -1,21 +1,35 @@
 import { Plugin } from "@opencode/plugin";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildDigestArgs, defaultPython, parseDigestOutput, type DigestInput } from "./core.ts";
+import {
+  buildDigestArgs,
+  defaultOutDir,
+  defaultPython,
+  parseDigestOutput,
+  resolveProjectPath,
+  type DigestInput,
+} from "./core.ts";
 
 function runCommand(
   cmd: string,
   args: string[],
   timeoutMs: number,
-  signal?: AbortSignal,
+  opts: { signal?: AbortSignal; cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     let timedOut = false;
     const child = execFile(
       cmd,
       args,
-      { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, ...(signal ? { signal } : {}) },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      },
       (err: any, stdout: string, stderr: string) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         if (err && err.killed) timedOut = true;
@@ -24,6 +38,10 @@ function runCommand(
     );
     child.on("error", () => undefined);
   });
+}
+
+function isAbsolutePath(p: string): boolean {
+  return isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/");
 }
 
 /**
@@ -38,6 +56,10 @@ export default Plugin.define({
     const defaultScript = fileURLToPath(new URL("../../scripts/video_digest.py", import.meta.url));
     const script = typeof opts.script === "string" && opts.script.trim() ? opts.script.trim() : defaultScript;
     const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15 * 60_000;
+    const projectDir = ctx.location.directory;
+    const outRoot = typeof opts.outDir === "string" && opts.outDir.trim() ? opts.outDir.trim() : ".media/digests";
+    const toolsDirOpt = typeof opts.toolsDir === "string" && opts.toolsDir.trim() ? opts.toolsDir.trim() : ".tools";
+    const toolsDir = resolveProjectPath(projectDir, toolsDirOpt);
 
     const tools = await ctx.tool.transform((editor) => {
       editor.namespace({
@@ -55,7 +77,7 @@ export default Plugin.define({
           type: "object",
           properties: {
             source: { type: "string", description: "Absolute/relative local media path or http(s) video URL" },
-            out: { type: "string", description: "Output directory (default: <file>.digest or ./video_digest_<ts>)" },
+            out: { type: "string", description: "Output directory (default: <project>/.media/digests/<slug>-<timestamp>; relative paths resolve against project)" },
             interval: { type: "number", description: "Frame grid interval seconds (default 5)" },
             max_frames: { type: "number", description: "Max grid frames (default 16)" },
             scene_threshold: { type: "number", description: "Scene change threshold (default 0.2, 0 = off)" },
@@ -75,13 +97,24 @@ export default Plugin.define({
           if (!existsSync(script)) {
             throw new Error(`video_digest.py not found: ${script}`);
           }
+          const input = { ...((rawInput ?? {}) as DigestInput) };
+          if (!input.out) {
+            input.out = defaultOutDir(projectDir, String(input.source ?? ""), outRoot);
+          } else if (!isAbsolutePath(String(input.out))) {
+            input.out = resolveProjectPath(projectDir, String(input.out));
+          }
           let spec: { cmd: string; args: string[] };
           try {
-            spec = buildDigestArgs((rawInput ?? {}) as DigestInput, script, python);
+            spec = buildDigestArgs(input, script, python);
           } catch (e) {
             throw new Error(e instanceof Error ? e.message : String(e));
           }
-          const res = await runCommand(spec.cmd, spec.args, timeoutMs, context?.signal);
+          const env = { ...process.env, MEDIA_TOOLS_DIR: toolsDir };
+          const res = await runCommand(spec.cmd, spec.args, timeoutMs, {
+            signal: context?.signal,
+            cwd: projectDir,
+            env,
+          });
           const info = parseDigestOutput(res.stdout);
           const parts: string[] = [];
           if (res.stdout.trim()) parts.push(res.stdout.trim());

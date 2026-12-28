@@ -7,12 +7,16 @@
       "options": {
         "tokenFile": "~/.config/opencode/tg-agent-token",
         "agent": "copilot",
-        "sessionTitle": "Telegram Agent"
+        "sessionTitle": "Telegram Agent",
+        "mediaDir": ".media/telegram"
       }
     },
     {
       "package": "/absolute/path/to/opencode-tg-agent/media-plugin",
-      "options": {}
+      "options": {
+        "outDir": ".media/digests",
+        "toolsDir": ".tools"
+      }
     }
   ]
 }

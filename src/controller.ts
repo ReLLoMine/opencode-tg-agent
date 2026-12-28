@@ -718,7 +718,7 @@ export class TgAgent {
       }
       const bytes = await this.api.downloadFile(info.file_path, this.aborter.signal);
       if (bytes.length > LIMIT) return { skipped: "файл больше 20 МБ (лимит Bot API)" };
-      const dir = join(dirname(this.cfg.archiveFile), "media");
+      const dir = this.cfg.mediaDir;
       mkdirSync(dir, { recursive: true });
       const rawName = m.mediaName || `file_${m.messageId}`;
       const safeName = `${m.chatId}_${m.messageId}_${rawName}`.replace(/[^\w.\-@]+/g, "_");

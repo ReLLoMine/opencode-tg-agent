@@ -15,6 +15,7 @@ function makeHarness() {
     chatIDs: [],
     sessionTitle: "Test Agent",
     archiveFile: join(dir, "archive.jsonl"),
+    mediaDir: join(dir, "media"),
     keepAliveMs: 45 * 60_000,
     startupGraceMs: 5000,
     editIntervalMs: 0,
@@ -815,6 +816,7 @@ test("video and voice are downloaded to media dir and passed as path + digest co
     assert.equal(p.files, undefined); // video is not attached as model file: agent works via shell path
     assert.match(p.text, /\[вложение video: .*_clip\.mp4 \(0\.0 МБ\)\]/);
     assert.ok(!p.text.includes("video_digest.py")); // Telegram plugin no longer embeds media pipeline commands
+    assert.ok(p.text.includes(h.cfg.mediaDir), "inbound media must be saved inside configured mediaDir");
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
 
     await h.agent.handleMessage(

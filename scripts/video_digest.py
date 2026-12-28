@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TOOLS_DIR = REPO_ROOT / ".tools"
+# Tools (venv/tinyasr) live in the pilot project by default: $MEDIA_TOOLS_DIR or ./.tools
+TOOLS_DIR = Path(os.environ.get("MEDIA_TOOLS_DIR") or (Path.cwd() / ".tools")).expanduser().resolve()
 VENV_DIR = TOOLS_DIR / "venv"
 IS_WIN = os.name == "nt"
 VENV_PY = VENV_DIR / ("Scripts/python.exe" if IS_WIN else "bin/python")
@@ -548,8 +549,21 @@ def main() -> int:
     source = args.source.strip()
     url_mode = is_url(source)
     url_meta: dict = {}
+    if not args.out:
+        slug_src = source
+        if url_mode:
+            try:
+                from urllib.parse import urlparse
+
+                pu = urlparse(source)
+                slug_src = (Path(pu.path).name or pu.hostname or "url")
+            except Exception:
+                slug_src = "url"
+        slug = re.sub(r"[^\w.-]+", "_", Path(slug_src).stem or "media").strip("_")[:40] or "media"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        args.out = str(Path.cwd() / ".media" / "digests" / f"{slug}-{stamp}")
     if url_mode:
-        out_dir = Path(args.out).expanduser() if args.out else Path.cwd() / f"video_digest_{int(time.time())}"
+        out_dir = Path(args.out).expanduser()
         out_dir.mkdir(parents=True, exist_ok=True)
         meta, refuse = inspect_url(source, args.max_duration, args.max_size_mb)
         if meta:
@@ -582,7 +596,7 @@ def main() -> int:
         if not media.exists():
             print(f"ОШИБКА: файл не найден: {media}", file=sys.stderr)
             return 2
-        out_dir = Path(args.out).expanduser() if args.out else media.with_name(media.stem + ".digest")
+        out_dir = Path(args.out).expanduser()
         out_dir.mkdir(parents=True, exist_ok=True)
 
     frames_dir = out_dir / "frames"

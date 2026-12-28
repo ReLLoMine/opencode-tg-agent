@@ -144,11 +144,12 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | **yt-dlp** | скачивание видео по ссылке (с пре-чеком) | опционально | PATH или авто-`pip` в `.tools/venv` | PATH/`yt-dlp.exe` или авто-`pip` в `.tools\venv\Scripts` |
 | **faster-whisper** | ASR-бэкенд `whisper` (фолбэк) | опционально | авто-`pip` в `.tools/venv` (+ модели с HF) | авто-`pip` в `.tools\venv` |
 | **TinyASR**: Rust/cargo + C-компилятор | быстрый ASR `--asr tinyasr/auto` | опционально | rustup + `gcc` | rustup + **MinGW-w64 gcc** (или MSYS2); MSVC `cl` не скриптуется |
-| **GPL-замечание** | TinyASR-код/модели не в репо | — | `python3 scripts/build_tinyasr.py` → `.tools/tinyasr/` | `python scripts/build_tinyasr.py` → `.tools\\tinyasr\\` |
+| **GPL-замечание** | TinyASR-код/модели не в репо | — | из каталога проекта: `python3 <repo>/scripts/build_tinyasr.py` → `<project>/.tools/tinyasr/` | `python <repo>\\scripts\\build_tinyasr.py` → `<project>\\.tools\\tinyasr\\` |
 
-- Пути по умолчанию: архив/медиа — Linux/macOS `$XDG_STATE_HOME/opencode/tg-agent/` (или
-  `~/.local/state/opencode/tg-agent/`), Windows `%LOCALAPPDATA%\opencode\tg-agent\`);
-  переопределяется `options.archiveFile`.
+- Пути по умолчанию: медиа/дайджесты/.tools — **в проекте** (`.media/telegram`,
+  `.media/digests`, `.tools`; опции `mediaDir`, `outDir`, `toolsDir`); архив — в state
+  (Linux/macOS `$XDG_STATE_HOME/opencode/tg-agent/` или `~/.local/state/opencode/tg-agent/`,
+  Windows `%LOCALAPPDATA%\opencode\tg-agent\`; переопределяется `options.archiveFile`).
 - `bash scripts/build_tinyasr.sh` остался тонкой обёрткой для Linux/macOS; на Windows
   запускай `python scripts/build_tinyasr.py`. Скрипты `scripts/*.py` не требуют bash/curl/gzip
   (используется stdlib Python).
@@ -160,6 +161,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | Опция | По умолчанию | Смысл |
 |---|---|---|
 | `tokenFile` | — | файл с токеном (первая непустая строка) |
+| `mediaDir` | `<project>/.media/telegram` | каталог вложений из Telegram (абсолютный или относительно каталога проекта/локации) |
 | `token` | — | токен строкой (лучше env `TG_AGENT_BOT_TOKEN`) |
 | `apiBase` | `https://api.telegram.org` | локальный Bot API / прокси |
 | `chatIDs` | `[]` | bootstrap-чаты, считаются одобренными сразу |
@@ -188,13 +190,34 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 инструментом **`media_digest`** и в общий скрипт `scripts/video_digest.py`.
 
 Плагин `media-plugin` (`options`: `python` — интерпретатор, по умолчанию `MEDIA_PYTHON` /
-`python3` на *nix, `python` на Windows; `script` — путь к `video_digest.py`; `timeoutMs`) не
+`python3` на *nix, `python` на Windows; `script` — путь к `video_digest.py`; `outDir` —
+куда класть дайджесты, по умолчанию `.media/digests` внутри проекта; `toolsDir` — `.tools`
+проекта (venv, TinyASR), передаётся скрипту как `MEDIA_TOOLS_DIR`; `timeoutMs`) не
 зависит от Telegram и регистрирует tool `media_digest({source, out?, interval?, max_frames?,
 scene_threshold?, asr?, tinyasr_lang?, whisper_model?, max_height?, max_duration?,
 max_size_mb?, no_install?})`: для локального файла или URL запускает `video_digest.py` без
-shell и возвращает stdout + пути `digest.md` / `contact_sheet.jpg` + содержимое дайджеста.
-Агент вызывает его как обычный инструмент; путь к старому скрипту сохранён для
+shell (cwd = каталог проекта) и возвращает stdout + пути `digest.md` / `contact_sheet.jpg` +
+содержимое дайджеста. Если `out` не задан, создаётся
+`<project>/.media/digests/<slug>-<YYYYMMDD-HHMMSS>/`; относительный `out` резолвится от
+проекта. Агент вызывает его как обычный инструмент; путь к старому скрипту сохранён для
 обратной совместимости.
+
+### Где хранятся файлы (раскладка в проекте)
+
+Всё медиа пишется в **проект, где запущена пилот-локация** (сейчас `~/Workplace/Assistant`):
+
+```
+~/Workplace/Assistant/
+  .media/telegram/        вложения из Telegram (фото/видео/voice/доки/стикеры/анимации)
+  .media/digests/<slug>-<ts>/  media_digest/video_digest: digest.md, contact_sheet.jpg, frames/, source/
+  .tools/                 venv (faster-whisper, yt-dlp) + tinyasr/ (repo, target, cli, models)
+```
+
+Раньше вложения лежали в `~/.local/state/opencode/tg-agent/media` — перенесены сюда.
+Архив сообщений остаётся в state (`$XDG_STATE_HOME/opencode/tg-agent/archive.jsonl` или
+`%LOCALAPPDATA%\opencode\tg-agent\archive.jsonl`; переопределяется `archiveFile`).
+Ручной запуск `python scripts/video_digest.py <source>` без `--out` тоже кладёт результат в
+`<cwd>/.media/digests/<slug>-<ts>`, а `.tools` берёт из `$MEDIA_TOOLS_DIR` или `<cwd>/.tools`.
 
 Входящие `video` / `video_note` / `voice` / `audio` (и `photo` / `document`) скачиваются через
 `getFile` в `.../tg-agent/media/` (лимит Bot API ~20 МБ; большие пропускаются с пометкой в
@@ -220,8 +243,9 @@ python3 scripts/video_digest.py <file|url> [--out DIR] [--interval 5] [--max-fra
 - **TinyASR** (Rust/C, GPL-3.0-or-later, INT4-пак `en-ru-uk` ~33 МБ) — основной бэкенд:
   `--asr auto` использует его, если собран (`.tools/tinyasr/`), иначе откатывается на
   whisper. Бинарь и модели в репозиторий **не вендорятся** (`.tools/` в `.gitignore`);
-  сборка/скачивание — `python scripts/build_tinyasr.py` (кросс-платформенно; `bash
-  scripts/build_tinyasr.sh` — обёртка для Linux/macOS): source с GitHub + `cargo build
+  сборка/скачивание — из каталога проекта: `python /path/to/opencode-tg-agent/scripts/build_tinyasr.py`
+  (кросс-платформенно; `.tools` = `<cwd>/.tools`, можно `--tools-dir` или `MEDIA_TOOLS_DIR`;
+  `bash scripts/build_tinyasr.sh` — обёртка для Linux/macOS): source с GitHub + `cargo build
   --release --features c-api`, CLI-обёртка (gcc/MinGW), модели `en-ru-uk.tzf` +
   `silero_vad.onnx` + `tinypar.tpar` с HF `TelegramMessenger/TinyASR`. Язык распознавания задаётся один:
   `--tinyasr-lang en|ru|uk` (по умолчанию `en`). Пример: на 11-секундном JFK-клипе

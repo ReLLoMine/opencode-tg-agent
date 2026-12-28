@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 import {
   approvePending,
   buildPromptText,
@@ -373,6 +374,9 @@ test("loadConfig reads token file and env overrides", () => {
     assert.equal(cfg.token, "123:abcDEF");
     assert.deepEqual(cfg.chatIDs, [1, 2]);
     assert.equal(cfg.apiBase, "https://api.telegram.org");
+    assert.equal(cfg.mediaDir, join(dir, ".media", "telegram"));
+    const cfgMedia = loadConfig({ tokenFile, mediaDir: ".media/custom" }, dir);
+    assert.equal(cfgMedia.mediaDir, join(dir, ".media", "custom"));
     const cfg2 = loadConfig({ env: { TG_AGENT_BOT_TOKEN: "999:zzz" } }, dir);
     assert.equal(cfg2.token, "999:zzz");
     assert.throws(() => loadConfig({ env: {} }, dir));

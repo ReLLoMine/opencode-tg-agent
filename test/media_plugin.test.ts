@@ -1,6 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildDigestArgs, defaultPython, parseDigestOutput } from "../media-plugin/src/core.ts";
+import { join } from "node:path";
+import {
+  buildDigestArgs,
+  defaultOutDir,
+  defaultPython,
+  parseDigestOutput,
+  resolveProjectPath,
+} from "../media-plugin/src/core.ts";
+
+test("media plugin: defaultOutDir is inside the pilot project under .media/digests", () => {
+  const fixed = Date.UTC(2026, 11, 28, 13, 5, 9);
+  const outFile = defaultOutDir("/home/u/Assistant", "/home/u/Assistant/.media/telegram/123_clip.mp4", ".media/digests", fixed);
+  assert.ok(outFile.startsWith(join("/home/u/Assistant", ".media", "digests")));
+  assert.match(outFile, /123_clip-\d{8}-\d{6}$/);
+  const outUrl = defaultOutDir("/home/u/Assistant", "https://youtu.be/abc?t=1", ".media/digests", fixed);
+  assert.match(outUrl, /abc-\d{8}-\d{6}$/);
+  assert.equal(resolveProjectPath("/home/u/Assistant", ".tools"), join("/home/u/Assistant", ".tools"));
+  assert.equal(resolveProjectPath("/home/u/Assistant", "/opt/media"), "/opt/media");
+});
 
 test("media plugin: defaultPython picks platform default and honours MEDIA_PYTHON", () => {
   assert.equal(defaultPython("linux", {}), "python3");
