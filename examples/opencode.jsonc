@@ -8,7 +8,8 @@
         "tokenFile": "~/.config/opencode/tg-agent-token",
         "agent": "copilot",
         "sessionTitle": "Telegram Agent",
-        "mediaDir": ".media/telegram"
+        "mediaDir": ".media/telegram",
+        "archiveFile": ".tg-agent/archive.jsonl"
       }
     }
   ]

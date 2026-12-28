@@ -28,7 +28,7 @@
   (фото/документ/voice/альбом), `telegram_edit`, `telegram_delete`, typing на длинных ходах;
 - Markdown: таблицы → `<pre>`, цитаты → `<blockquote>`, спойлеры, strikethrough;
 - ретеншн архива (`archiveMaxBytes`/`archiveRetentionDays`), `namespace` для инстансов;
-- кроссплатформенность путей (`LOCALAPPDATA` на Windows).
+- кроссплатформенные относительные пути от каталога проекта (`mediaDir`, `archiveFile`).
 
 Осталось (L / инфраструктура):
 - webhook-транспорт вместо long-poll (публичный HTTPS + secret);

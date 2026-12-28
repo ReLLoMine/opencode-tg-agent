@@ -58,13 +58,10 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
   if (!token) throw new Error("tg-agent: no bot token (set TG_AGENT_BOT_TOKEN or options.tokenFile)");
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(token)) throw new Error("tg-agent: token format looks invalid");
 
-  const archiveBase =
-    process.platform === "win32"
-      ? join(env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "opencode")
-      : join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode");
   const namespace =
     typeof opts.namespace === "string" ? opts.namespace.trim().replace(/[^\w.-]+/g, "_") : "";
-  const archiveDefault = join(archiveBase, "tg-agent", ...(namespace ? [namespace] : []), "archive.jsonl");
+  // Archive lives inside the pilot project by default: <project>/.tg-agent[/<namespace>]/archive.jsonl
+  const archiveDefault = join(locationDir, ".tg-agent", ...(namespace ? [namespace] : []), "archive.jsonl");
 
   const chatIDs = Array.isArray(opts.chatIDs)
     ? opts.chatIDs.map((v) => Number(v)).filter((v) => Number.isFinite(v))

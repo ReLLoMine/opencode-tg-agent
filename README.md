@@ -40,7 +40,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
   - `telegram_pass()` — осознанно промолчать (👍 с автоснятием по `passReactionTtlMs`);
   - `telegram_chats()`, `telegram_history({chat?, before?, limit?})`,
     `telegram_search({query, chat?, limit?})` — чаты и архив переписки (JSONL,
-    `~/.local/state/opencode/tg-agent/archive.jsonl`);
+    `<project>/.tg-agent/archive.jsonl`);
   - входящие фото/документы скачиваются в `.../tg-agent/media/` и прикладываются к
     `session.prompt` как `files`; реакции: 👀 при взятии в работу, снимаются по завершении
     (👍 при `pass`, 😢 при ошибке).
@@ -138,9 +138,10 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | **Telegram bot token** | @BotFather | да | env `TG_AGENT_BOT_TOKEN` или `tokenFile` (chmod 600) | env или `tokenFile` (`~` раскрывается, в JSON путях экранируй `\\`) |
 
 - Вложения из Telegram по умолчанию — в проекте: `<project>/.media/telegram` (опция `mediaDir`).
-  Архив — в state (Linux/macOS `$XDG_STATE_HOME/opencode/tg-agent/` или `~/.local/state/opencode/tg-agent/`,
-  Windows `%LOCALAPPDATA%\opencode\tg-agent\`; переопределяется `options.archiveFile`).
-  Разбор медиа и `.tools` — в репозитории
+- Архив сообщений — тоже в проекте: `<project>/.tg-agent/archive.jsonl` (опция `archiveFile`;
+  при `namespace` — `.tg-agent/<namespace>/archive.jsonl`). Старый файл из
+  `~/.local/state/opencode/tg-agent/` перенесён в `~/Workplace/Assistant/.tg-agent/archive.jsonl`.
+- Разбор медиа и `.tools` — в репозитории
   [opencode-media-plugin](https://github.com/ReLLoMine/opencode-media-plugin).
 
 ### Опции плагина (`options`)
@@ -154,7 +155,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `chatIDs` | `[]` | bootstrap-чаты, считаются одобренными сразу |
 | `agent` | — | ID агента, назначается сессии через `switchAgent` |
 | `sessionTitle` | `Telegram Agent` | заголовок сессии |
-| `archiveFile` | `~/.local/state/opencode/tg-agent/archive.jsonl` | архив переписки |
+| `archiveFile` | `<project>/.tg-agent/archive.jsonl` | архив переписки (абсолютный или относительно каталога проекта) |
 | `keepAliveMs` | 45 мин | период keep-alive пинга |
 | `startupGraceMs` | 5000 | окно «свежести» сообщения (бэклог старше — только архив) |
 | `editIntervalMs` | 1200 | троттлинг правок стрима |
@@ -164,7 +165,7 @@ Telegram-мост для OpenCode V2: **одна сессия-пилот** на 
 | `passReactionTtlMs` | 5000 | через сколько мс снимать 👍 после `telegram_pass` (0 — не снимать; новая реакция на сообщении отменяет таймер) |
 | `permissionCardTtlMs` | 600000 | через сколько мс удалять неотвеченную permission-карточку (0 — не удалять) |
 | `ownerChatId` | авто | chat_id приватного чата владельца для всех системных карточек (иначе определяется автоматически: чат, где нажали одобрение → единственный приватный → самый свежий) |
-| `namespace` | — | префикс KV-ключей и подкаталога архива (несколько инстансов/ботов) |
+| `namespace` | — | префикс KV-ключей и подкаталога архива `.tg-agent/<namespace>/` (несколько инстансов/ботов) |
 | `archiveMaxBytes` | 0 | макс. размер архива в байтах (0 — без лимита), старые записи вытесняются |
 | `archiveRetentionDays` | 0 | хранить архив N дней (0 — без ограничения) |
 | `typingIntervalMs` | 4000 | период обновления `typing…` на длинных ходах (мин. 1000) |
