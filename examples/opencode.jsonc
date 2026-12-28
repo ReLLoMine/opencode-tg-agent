@@ -9,7 +9,9 @@
         "agent": "copilot",
         "sessionTitle": "Telegram Agent",
         "mediaDir": ".media/telegram",
-        "archiveFile": ".tg-agent/archive.jsonl"
+        "archiveFile": ".tg-agent/archive.jsonl",
+        "passReactionEmoji": "✍",
+        "passReactionTtlMs": 5000
       }
     }
   ]

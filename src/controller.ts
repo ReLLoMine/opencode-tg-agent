@@ -655,7 +655,7 @@ export class TgAgent {
   }
 
   /**
-   * Single place for message reactions: cancels any pending 👍 auto-clear for the message
+   * Single place for message reactions: cancels any pending pass-reaction auto-clear for the message
    * (a newer reaction must not be removed by an old timer) and optionally schedules one.
    */
   private async applyReaction(chatId: number, messageId: number, emoji: string, clearAfterMs?: number): Promise<void> {
@@ -680,7 +680,7 @@ export class TgAgent {
     const rec = this.reactionTimers.get(key);
     if (!rec || rec.token !== token) return;
     this.reactionTimers.delete(key);
-    if (this.currentReaction.get(key) !== "👍") return;
+    if (this.currentReaction.get(key) !== this.cfg.passReactionEmoji) return;
     this.currentReaction.set(key, "");
     await this.api.setReaction(chatId, messageId, "");
   }
@@ -1119,7 +1119,7 @@ export class TgAgent {
         // Outbound is tool-driven only: the model answers via telegram_send / telegram_send_file.
         // Plain final text of the turn is never projected into Telegram automatically.
         if (turn.passed) {
-          await finishReaction("👍", this.cfg.passReactionTtlMs);
+          await finishReaction(this.cfg.passReactionEmoji, this.cfg.passReactionTtlMs);
         } else {
           await finishReaction("");
         }

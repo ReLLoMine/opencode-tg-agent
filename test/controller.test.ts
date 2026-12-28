@@ -23,6 +23,7 @@ function makeHarness() {
     groupPolicy: "all",
     mediaGroupDelayMs: 5,
     passReactionTtlMs: 60_000,
+    passReactionEmoji: "✍",
     permissionCardTtlMs: 600_000,
     namespace: "",
     archiveMaxBytes: 0,
@@ -215,13 +216,13 @@ test("pass suppresses auto reply and marks the message", async () => {
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const out = h.sent.filter((s) => s.chatId === -100);
     assert.equal(out.length, 0);
-    assert.ok(h.reactions.some((r) => r.chatId === -100 && r.messageId === 5 && r.emoji === "👍"));
+    assert.ok(h.reactions.some((r) => r.chatId === -100 && r.messageId === 5 && r.emoji === "✍"));
   } finally {
     h.cleanup();
   }
 });
 
-test("pass reaction 👍 is removed automatically after passReactionTtlMs", async () => {
+test("pass reaction ✍ is removed automatically after passReactionTtlMs", async () => {
   const h = makeHarness();
   try {
     h.agent.cfg.passReactionTtlMs = 25;
@@ -229,16 +230,16 @@ test("pass reaction 👍 is removed automatically after passReactionTtlMs", asyn
     h.agent.toolPass();
     await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
     const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 61).map((r) => r.emoji);
-    assert.deepEqual(forMsg(), ["👀", "👍"]);
+    assert.deepEqual(forMsg(), ["👀", "✍"]);
     await new Promise((r) => setTimeout(r, 70));
-    assert.deepEqual(forMsg(), ["👀", "👍", ""]);
+    assert.deepEqual(forMsg(), ["👀", "✍", ""]);
     assert.equal(h.agent.reactionTimers.size, 0);
   } finally {
     h.cleanup();
   }
 });
 
-test("a newer reaction on the message is not removed by the 👍 auto-clear timer", async () => {
+test("a newer reaction on the message is not removed by the pass-reaction auto-clear timer", async () => {
   const h = makeHarness();
   try {
     h.agent.cfg.passReactionTtlMs = 30;
@@ -249,7 +250,7 @@ test("a newer reaction on the message is not removed by the 👍 auto-clear time
     await h.agent.applyReaction(-100, 62, "😢");
     await new Promise((r) => setTimeout(r, 80));
     const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 62).map((r) => r.emoji);
-    assert.deepEqual(forMsg(), ["👀", "👍", "😢"]); // no trailing "" clearing the newer reaction
+    assert.deepEqual(forMsg(), ["👀", "✍", "😢"]); // no trailing "" clearing the newer reaction
     assert.equal(h.agent.reactionTimers.size, 0);
   } finally {
     h.cleanup();
@@ -268,8 +269,8 @@ test("stop() cancels pending reaction timers", async () => {
     assert.equal(h.agent.reactionTimers.size, 0);
     await new Promise((r) => setTimeout(r, 60));
     const forMsg = h.reactions.filter((r) => r.chatId === -100 && r.messageId === 63).map((r) => r.emoji);
-    // stop() clears the still-visible 👍 immediately and cancels the timer (no repeat after wait)
-    assert.deepEqual(forMsg, ["👀", "👍", ""]);
+    // stop() clears the still-visible ✍ immediately and cancels the timer (no repeat after wait)
+    assert.deepEqual(forMsg, ["👀", "✍", ""]);
   } finally {
     h.cleanup();
   }
@@ -1203,6 +1204,23 @@ test("telegram_edit and telegram_delete are logged into archive (edit/delete eve
     assert.match(lines, /#77 agent deleted/);
     const found = await h.agent.toolSearch({ query: "deleted" });
     assert.match(found, /#77 agent deleted/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("passReactionEmoji option is configurable (and timer checks the configured emoji)", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.cfg.passReactionEmoji = "🔥";
+    h.agent.cfg.passReactionTtlMs = 25;
+    await h.agent.handleMessage(h.msg(-100, 66, "пас кастомно"));
+    h.agent.toolPass();
+    await h.agent.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    const forMsg = () => h.reactions.filter((r) => r.chatId === -100 && r.messageId === 66).map((r) => r.emoji);
+    assert.deepEqual(forMsg(), ["👀", "🔥"]);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(forMsg(), ["👀", "🔥", ""]); // only the configured reaction is auto-cleared
   } finally {
     h.cleanup();
   }

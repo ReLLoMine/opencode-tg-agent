@@ -379,6 +379,9 @@ test("loadConfig reads token file and env overrides", () => {
     assert.equal(cfg.archiveFile, join(dir, ".tg-agent", "archive.jsonl"));
     const cfgNs = loadConfig({ tokenFile, namespace: "work" }, dir);
     assert.equal(cfgNs.archiveFile, join(dir, ".tg-agent", "work", "archive.jsonl"));
+    assert.equal(cfg.passReactionEmoji, "✍");
+    const cfgEmoji = loadConfig({ tokenFile, passReactionEmoji: "🔥" }, dir);
+    assert.equal(cfgEmoji.passReactionEmoji, "🔥");
     const cfgMedia = loadConfig({ tokenFile, mediaDir: ".media/custom" }, dir);
     assert.equal(cfgMedia.mediaDir, join(dir, ".media", "custom"));
     const cfg2 = loadConfig({ env: { TG_AGENT_BOT_TOKEN: "999:zzz" } }, dir);
