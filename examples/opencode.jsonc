@@ -11,6 +11,7 @@
         "mediaDir": ".media/telegram",
         "archiveFile": ".tg-agent/archive.jsonl",
         "messageDebounceMs": 1500,
+        "permissionSessionScope": "agent",
         "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
         "passReactionEmoji": "✍",
         "passReactionTtlMs": 5000

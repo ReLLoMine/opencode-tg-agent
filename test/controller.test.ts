@@ -29,6 +29,7 @@ function makeHarness() {
     reactions: { working: "🤔", queued: "🥱", error: "🤡" },
     prompt: {},
     permissionCardTtlMs: 600_000,
+    permissionSessionScope: "agent",
     namespace: "",
     archiveMaxBytes: 0,
     archiveRetentionDays: 0,
@@ -433,6 +434,7 @@ test("access request with only group chats approved: no card in group, code hint
 test("system cards (access/permission/form) go only to the single owner private chat", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     // second private chat appears; explicit ownerChatId picks 250
     h.agent.access["250"] = { chatId: 250, kind: "private", title: "Other", alias: "other", approvedAt: 2, lastUsed: 2 };
     h.agent.cfg.ownerChatId = 250;
@@ -478,6 +480,7 @@ test("system cards (access/permission/form) go only to the single owner private 
 test("approving from a private chat remembers it as owner chat for later cards", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     h.agent.access["250"] = { chatId: 250, kind: "private", title: "Other", alias: "other", approvedAt: 2, lastUsed: 2 };
     h.agent.access["-100"] = { chatId: -100, kind: "supergroup", title: "Work", alias: "work", approvedAt: 1, lastUsed: 1 };
     h.agent.pending["303"] = {
@@ -633,6 +636,7 @@ test("messages from another chat while busy are queued and started after finish"
 test("permission card goes only to private chats, is shortened, buttons work", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     const longCmd = "set -e\ncd /srv/app\necho " + "x".repeat(500) + "\nrm -rf /tmp/x\nfinal line";
     await h.agent.handleEvent({
       type: "permission.asked",
@@ -668,6 +672,7 @@ test("permission card goes only to private chats, is shortened, buttons work", a
 test("permission card is deleted when answered from another side (permission.replied) and on stale taps", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     await h.agent.handleEvent({
       type: "permission.asked",
       data: { id: "req2", sessionID: "s1", action: "shell", resources: ["ls"] },
@@ -696,6 +701,7 @@ test("permission card is deleted when answered from another side (permission.rep
 test("permission card is removed by timeout (permissionCardTtlMs)", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     h.agent.cfg.permissionCardTtlMs = 25;
     await h.agent.handleEvent({
       type: "permission.asked",
@@ -713,6 +719,7 @@ test("permission card is removed by timeout (permissionCardTtlMs)", async () => 
 test("form.created shows fields only in private chats and next text answers the form", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     await h.agent.handleEvent({
       type: "form.created",
       data: {
@@ -738,6 +745,7 @@ test("form.created shows fields only in private chats and next text answers the 
 test("form card is deleted when the form is answered or cancelled elsewhere", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     await h.agent.handleEvent({
       type: "form.created",
       data: {
@@ -3231,6 +3239,7 @@ test("bootstrap chatIDs are not treated as private until confirmed; kind/title u
 test("form answers are bound to owner chat and formID; other chats proceed normally", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     h.agent.access["400"] = {
       chatId: 400,
       kind: "private",
@@ -3281,6 +3290,7 @@ test("form answers are bound to owner chat and formID; other chats proceed norma
 test("permission cards clean routing entries and cap active cards without blocking new ones", async () => {
   const h = makeHarness();
   try {
+    h.agent.sessionID = "s1";
     await h.agent.handleEvent({
       type: "permission.asked",
       data: { id: "req-settle", sessionID: "s1", action: "shell", resources: ["ls"] },
@@ -3702,6 +3712,150 @@ test("telegram_send_file rejects oversized outbound files before reading content
       /too large/,
     );
   } finally {
+    h.cleanup();
+  }
+});
+
+test("permission/form cards are limited to pilot and descendant sessions by default", async () => {
+  const h = makeHarness();
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(h.cfg.sessionsDb!);
+    db.exec("CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text)");
+    const ins = db.prepare("INSERT INTO session_v2 (id, parent_id) VALUES (?, ?)");
+    for (const [id, parent] of [
+      ["s1", null],
+      ["s1-child", "s1"],
+      ["s1-grand", "s1-child"],
+      ["foreign", null],
+      ["foreign-child", "foreign"],
+    ] as const) {
+      ins.run(id, parent);
+    }
+    db.close();
+    h.agent.sessionID = "s1";
+
+    const permCards = () => h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    const ask = (id: string, sessionID: string) =>
+      h.agent.handleEvent({
+        type: "permission.asked",
+        data: { id, sessionID, action: "shell", resources: [id] },
+      });
+
+    await ask("p-pilot", "s1");
+    await ask("p-child", "s1-child");
+    await ask("p-grand", "s1-grand");
+    assert.equal(permCards().length, 3);
+    assert.equal(h.agent.permissionCards.size, 3);
+    assert.deepEqual([...h.agent.permByRequest.keys()].sort(), ["p-child", "p-grand", "p-pilot"]);
+
+    const sentBeforeForeign = h.sent.length;
+    await ask("p-foreign", "foreign");
+    await ask("p-foreign-child", "foreign-child");
+    await ask("p-unknown", "missing-session");
+    await ask("p-empty", "");
+    assert.equal(h.sent.length, sentBeforeForeign);
+    assert.equal(h.agent.permissionCards.size, 3);
+    for (const id of ["p-foreign", "p-foreign-child", "p-unknown", "p-empty"]) {
+      assert.equal(h.agent.permByRequest.has(id), false, `${id} must not be stored`);
+    }
+
+    const form = (id: string, sessionID: string, title: string) =>
+      h.agent.handleEvent({
+        type: "form.created",
+        data: { form: { id, sessionID, title, fields: [{ key: "x", required: true }] } },
+      });
+    await form("f-pilot", "s1", "Deploy form pilot");
+    await form("f-child", "s1-child", "Deploy form child");
+    await form("f-grand", "s1-grand", "Deploy form grand");
+    assert.equal(h.sent.filter((s) => /Deploy form/.test(s.text)).length, 3);
+    assert.equal(h.agent.forms.size, 3);
+
+    const sentBeforeForeignForm = h.sent.length;
+    await form("f-foreign", "foreign", "Deploy form foreign");
+    await form("f-foreign-child", "foreign-child", "Deploy form foreign-child");
+    await form("f-unknown", "missing-session", "Deploy form unknown");
+    await form("f-empty", "", "Deploy form empty");
+    assert.equal(h.sent.length, sentBeforeForeignForm);
+    assert.equal(h.agent.forms.size, 3);
+    for (const id of ["f-foreign", "f-foreign-child", "f-unknown", "f-empty"]) {
+      assert.equal(h.agent.forms.has(id), false, `${id} must not be stored`);
+    }
+    await h.agent.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("permissionSessionScope=all forwards permission/form cards for foreign sessions", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "s1";
+    h.agent.cfg.permissionSessionScope = "all";
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "p-any", sessionID: "foreign-tui", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.sent.filter((s) => /Запрос разрешения/.test(s.text)).length, 1);
+    assert.ok(h.agent.permByRequest.has("p-any"));
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: { form: { id: "f-any", sessionID: "foreign-tui", title: "Any form", fields: [{ key: "x", required: true }] } },
+    });
+    assert.ok(h.sent.some((s) => /Any form/.test(s.text)));
+    assert.ok(h.agent.forms.has("f-any"));
+
+    // Scope "all" works even without a pilot session and with an unavailable DB.
+    h.agent.sessionID = undefined;
+    h.agent.cfg.sessionsDb = join(h.ctx.location.directory, "missing.db");
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "p-any2", sessionID: "whatever", action: "edit", resources: ["x"] },
+    });
+    assert.ok(h.agent.permByRequest.has("p-any2"));
+    await h.agent.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("permission/form scope fails closed on DB error: pilot only and a warning", async () => {
+  const h = makeHarness();
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: any[]) => warnings.push(args.join(" "));
+  try {
+    h.agent.sessionID = "s1";
+    // h.cfg.sessionsDb points to a missing DB file in the harness.
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "e-pilot", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    assert.ok(h.agent.permByRequest.has("e-pilot"));
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "e-child", sessionID: "s1-child", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.agent.permByRequest.has("e-child"), false);
+    assert.equal(h.sent.filter((s) => /Запрос разрешения/.test(s.text)).length, 1);
+    assert.ok(
+      warnings.some((w) => /cannot read session_v2 parents/.test(w) && /only pilot session s1/.test(w)),
+      warnings.join("\n"),
+    );
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: { form: { id: "e-form-child", sessionID: "s1-child", title: "Child form", fields: [{ key: "x", required: true }] } },
+    });
+    assert.equal(h.agent.forms.has("e-form-child"), false);
+    assert.equal(h.sent.some((s) => /Child form/.test(s.text)), false);
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "e-empty", sessionID: "" },
+    });
+    assert.equal(h.agent.permByRequest.has("e-empty"), false);
+  } finally {
+    console.warn = origWarn;
+    await h.agent.stop().catch(() => undefined);
     h.cleanup();
   }
 });

@@ -134,6 +134,76 @@ export async function readSessionsFromDb(
 }
 
 /**
+ * Read id -> parent_id from the real OpenCode SQLite DB (`session_v2`).
+ * Throws when the DB/table is unavailable so callers can fail closed.
+ */
+export async function readSessionParentsFromDb(dbPath: string): Promise<Map<string, string | null>> {
+  if (!dbPath) throw new Error("sessions DB path is empty");
+  if (!existsSync(dbPath)) throw new Error(`sessions DB not found: ${dbPath}`);
+
+  let DatabaseSync: any;
+  try {
+    const mod: any = await import("node:sqlite");
+    DatabaseSync = mod.DatabaseSync;
+  } catch (e) {
+    throw new Error(`node:sqlite is unavailable: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (typeof DatabaseSync !== "function") throw new Error("node:sqlite DatabaseSync is unavailable");
+
+  let db: any;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch {
+    try {
+      db = new DatabaseSync(dbPath);
+    } catch (e) {
+      throw new Error(`cannot open sessions DB: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  try {
+    const rows: any[] = db.prepare("SELECT id, parent_id FROM session_v2 WHERE id IS NOT NULL").all() ?? [];
+    const parents = new Map<string, string | null>();
+    for (const r of rows) {
+      const id = typeof r?.id === "string" ? r.id.trim() : "";
+      if (!id) continue;
+      const parent = typeof r?.parent_id === "string" && r.parent_id.trim() ? r.parent_id.trim() : null;
+      parents.set(id, parent);
+    }
+    return parents;
+  } catch (e) {
+    throw new Error(`failed to read session_v2 parents: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** True when `sessionID` is a strict descendant of `ancestorID` via parent_id chain (cycle-safe). */
+export function isSessionDescendantOf(
+  parents: ReadonlyMap<string, string | null>,
+  sessionID: string,
+  ancestorID: string,
+): boolean {
+  const start = String(sessionID ?? "").trim();
+  const root = String(ancestorID ?? "").trim();
+  if (!start || !root || start === root) return false;
+  let cur: string | null | undefined = start;
+  const seen = new Set<string>();
+  while (cur && !seen.has(cur)) {
+    const node: string = cur;
+    seen.add(node);
+    const parent: string | null = parents.get(node) ?? null;
+    if (!parent) return false;
+    if (parent === root) return true;
+    cur = parent;
+  }
+  return false;
+}
+
+/**
  * Merge live OpenCode sessions with the bot's KV history: live data wins on
  * timestamps/title, history supplies labels and sessions missing from the DB.
  * The current bot session is always included and the list is newest first.

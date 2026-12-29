@@ -28,6 +28,8 @@ export interface AgentConfig {
   };
   prompt: PromptOptions;
   permissionCardTtlMs: number;
+  /** Forward permission/form cards only for agent-owned sessions (pilot + descendants) or all sessions. */
+  permissionSessionScope: "agent" | "all";
   ownerChatId?: number;
   namespace: string;
   archiveMaxBytes: number;
@@ -180,6 +182,15 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
   if (promptExtra !== undefined) prompt.extra = promptExtra;
   if (promptTemplate !== undefined) prompt.template = promptTemplate;
 
+  const rawScope = opts.permissionSessionScope;
+  let permissionSessionScope: "agent" | "all" = "agent";
+  if (rawScope !== undefined && rawScope !== null && !(typeof rawScope === "string" && !rawScope.trim())) {
+    const scope = String(rawScope).trim().toLowerCase();
+    if (scope !== "agent" && scope !== "all") {
+      throw new Error('tg-agent: options.permissionSessionScope must be "agent" or "all"');
+    }
+    permissionSessionScope = scope;
+  }
 
   return {
     token,
@@ -215,6 +226,7 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     reactions,
     prompt,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
+    permissionSessionScope,
     ownerChatId:
       opts.ownerChatId !== undefined &&
       opts.ownerChatId !== null &&

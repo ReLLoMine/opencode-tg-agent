@@ -30,6 +30,7 @@ import {
 } from "../src/pure.ts";
 import { MessageArchive } from "../src/archive.ts";
 import { loadConfig } from "../src/config.ts";
+import { isSessionDescendantOf } from "../src/sessions.ts";
 
 test("splitText respects limit and prefers boundaries", () => {
   assert.deepEqual(splitText("hello"), ["hello"]);
@@ -889,6 +890,14 @@ test("loadConfig validates nullable/empty numeric options and clamps typingInter
     assert.equal(loadConfig({ tokenFile, ownerChatId: 0 }, dir).ownerChatId, undefined);
     assert.equal(loadConfig({ tokenFile, ownerChatId: -100 }, dir).ownerChatId, -100);
     assert.equal(loadConfig({ tokenFile, typingIntervalMs: 999_999 }, dir).typingIntervalMs, 60_000);
+    assert.equal(cfg.permissionSessionScope, "agent");
+    assert.equal(loadConfig({ tokenFile, permissionSessionScope: "all" }, dir).permissionSessionScope, "all");
+    assert.equal(loadConfig({ tokenFile, permissionSessionScope: " AGENT " }, dir).permissionSessionScope, "agent");
+    assert.equal(loadConfig({ tokenFile, permissionSessionScope: "" }, dir).permissionSessionScope, "agent");
+    assert.throws(
+      () => loadConfig({ tokenFile, permissionSessionScope: "owner" }, dir),
+      /permissionSessionScope must be "agent" or "all"/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -914,4 +923,23 @@ test("MessageArchive marks seen only after successful write; from=agent matches 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("isSessionDescendantOf follows parent_id chains and is cycle-safe", () => {
+  const parents = new Map<string, string | null>([
+    ["pilot", null],
+    ["child", "pilot"],
+    ["grand", "child"],
+    ["foreign", null],
+    ["foreign-child", "foreign"],
+    ["loop-a", "loop-b"],
+    ["loop-b", "loop-a"],
+  ]);
+  assert.equal(isSessionDescendantOf(parents, "child", "pilot"), true);
+  assert.equal(isSessionDescendantOf(parents, "grand", "pilot"), true);
+  assert.equal(isSessionDescendantOf(parents, "foreign", "pilot"), false);
+  assert.equal(isSessionDescendantOf(parents, "foreign-child", "pilot"), false);
+  assert.equal(isSessionDescendantOf(parents, "missing", "pilot"), false);
+  assert.equal(isSessionDescendantOf(parents, "pilot", "pilot"), false);
+  assert.equal(isSessionDescendantOf(parents, "loop-a", "pilot"), false);
 });

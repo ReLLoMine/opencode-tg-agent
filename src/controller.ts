@@ -52,9 +52,11 @@ import {
 import {
   SESSION_HISTORY_LIMIT,
   defaultOpenCodeDbPath,
+  isSessionDescendantOf,
   mergeSessionLists,
   normalizeSessionHistory,
   normalizeTs,
+  readSessionParentsFromDb,
   readSessionsFromDb,
 } from "./sessions.ts";
 import type {
@@ -90,6 +92,7 @@ const STICKER_SETS_MAX = 40;
 const STICKER_PREVIEW_CACHE_MAX = 500;
 const CURRENT_REACTION_MAX = 1_000;
 const AGENT_REACTION_KEYS_MAX = 1_000;
+const SESSION_PARENT_CACHE_TTL_MS = 30_000;
 
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   map.delete(key);
@@ -244,6 +247,12 @@ export class TgAgent {
   private timers: Array<ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>> = [];
   private stopped = false;
   private sessionLock: Promise<void> = Promise.resolve();
+  /** Short-lived cache of session_v2 id -> parent_id for permission/form session filtering. */
+  private sessionParentsCache?: {
+    at: number;
+    parents: Map<string, string | null>;
+    error?: string;
+  };
 
   constructor(
     private readonly ctx: any,
@@ -2163,6 +2172,48 @@ export class TgAgent {
     return suffix ? `${head}\n\n${suffix}` : head;
   }
 
+  private async getSessionParentsCached(): Promise<Map<string, string | null>> {
+    const now = Date.now();
+    const cached = this.sessionParentsCache;
+    if (cached && now - cached.at < SESSION_PARENT_CACHE_TTL_MS) {
+      if (cached.error) throw new Error(cached.error);
+      return cached.parents;
+    }
+    const dbPath = this.cfg.sessionsDb || defaultOpenCodeDbPath();
+    try {
+      const parents = await readSessionParentsFromDb(dbPath);
+      this.sessionParentsCache = { at: now, parents };
+      return parents;
+    } catch (e) {
+      const message = describeError(e);
+      this.sessionParentsCache = { at: now, parents: new Map(), error: message };
+      throw new Error(message);
+    }
+  }
+
+  /**
+   * Whether permission/form cards may be forwarded for this session.
+   * Scope "agent": only the pilot session (this.sessionID) or its descendants in session_v2.
+   * DB errors fail closed: only an exact pilot session match is allowed, with a warning.
+   */
+  private async isCardSessionAllowed(sessionID: string): Promise<boolean> {
+    if (this.cfg.permissionSessionScope === "all") return true;
+    const sid = String(sessionID ?? "").trim();
+    if (!sid) return false;
+    const pilot = String(this.sessionID ?? "").trim();
+    if (!pilot) return false;
+    if (sid === pilot) return true;
+    try {
+      const parents = await this.getSessionParentsCached();
+      return isSessionDescendantOf(parents, sid, pilot);
+    } catch (e) {
+      this.warn(
+        `permission/form scope: cannot read session_v2 parents (${describeError(e)}); forwarding only pilot session ${pilot}`,
+      );
+      return false;
+    }
+  }
+
   private async handlePermissionAsked(d: any): Promise<void> {
     const requestID = String(d.requestID ?? d.id ?? d.permissionID ?? d.permission?.id ?? "");
     const sessionID = String(d.sessionID ?? d.permission?.sessionID ?? "");
@@ -2170,6 +2221,7 @@ export class TgAgent {
       this.warn("permission.asked without request/session id:", Object.keys(d ?? {}).join(","));
       return;
     }
+    if (!(await this.isCardSessionAllowed(sessionID))) return;
     this.prunePermissionCards();
     const action = String(d.action ?? d.permission?.action ?? "action");
     const resources: string[] = Array.isArray(d.resources)
@@ -2236,6 +2288,7 @@ export class TgAgent {
     const formID = String(form.id ?? d.formID ?? "");
     const sessionID = String(form.sessionID ?? d.sessionID ?? "");
     if (!formID || !sessionID) return;
+    if (!(await this.isCardSessionAllowed(sessionID))) return;
     const rawFields: any[] = Array.isArray(form.fields) ? form.fields : [];
     const fields: FormField[] = rawFields.map((f) => ({
       key: String(f.key ?? ""),
