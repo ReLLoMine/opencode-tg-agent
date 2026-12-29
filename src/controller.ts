@@ -56,6 +56,7 @@ import {
   mergeSessionLists,
   normalizeSessionHistory,
   normalizeTs,
+  parseDelegatedSessionsRegistry,
   readSessionParentsFromDb,
   readSessionsFromDb,
 } from "./sessions.ts";
@@ -251,6 +252,14 @@ export class TgAgent {
   private sessionParentsCache?: {
     at: number;
     parents: Map<string, string | null>;
+    error?: string;
+  };
+  /** mtime/size cache of the delegated-sessions registry written by opencode-sessions-plugin. */
+  private delegatedSessionsCache?: {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    sessions: Map<string, number>;
     error?: string;
   };
 
@@ -2191,18 +2200,72 @@ export class TgAgent {
     }
   }
 
+  /** Read the delegated-sessions registry, cached by path + mtime + size (missing file = empty). */
+  private loadDelegatedSessions(): Map<string, number> {
+    const filePath = this.cfg.delegatedSessionsFile;
+    if (!filePath) return new Map();
+    let st;
+    try {
+      st = statSync(filePath);
+    } catch (e: any) {
+      this.delegatedSessionsCache = undefined;
+      if (e && e.code === "ENOENT") return new Map();
+      this.warn(
+        `delegated sessions registry: cannot stat ${filePath} (${describeError(e)}); ignoring delegated sessions`,
+      );
+      return new Map();
+    }
+    if (!st.isFile()) {
+      this.delegatedSessionsCache = undefined;
+      this.warn(`delegated sessions registry: ${filePath} is not a file; ignoring delegated sessions`);
+      return new Map();
+    }
+    const cached = this.delegatedSessionsCache;
+    if (cached && cached.path === filePath && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.error ? new Map() : cached.sessions;
+    }
+    try {
+      const raw = JSON.parse(readFileSync(filePath, "utf8"));
+      const sessions = parseDelegatedSessionsRegistry(raw);
+      this.delegatedSessionsCache = { path: filePath, mtimeMs: st.mtimeMs, size: st.size, sessions };
+      return sessions;
+    } catch (e) {
+      const message = describeError(e);
+      this.warn(
+        `delegated sessions registry: cannot read ${filePath} (${message}); ignoring delegated sessions`,
+      );
+      this.delegatedSessionsCache = {
+        path: filePath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        sessions: new Map(),
+        error: message,
+      };
+      return new Map();
+    }
+  }
+
+  private isDelegatedSession(sessionID: string, now: number = Date.now()): boolean {
+    const updatedAt = this.loadDelegatedSessions().get(sessionID);
+    if (updatedAt === undefined) return false;
+    const ttl = this.cfg.delegatedSessionsTtlMs;
+    return ttl <= 0 || now - updatedAt <= ttl;
+  }
+
   /**
    * Whether permission/form cards may be forwarded for this session.
-   * Scope "agent": only the pilot session (this.sessionID) or its descendants in session_v2.
-   * DB errors fail closed: only an exact pilot session match is allowed, with a warning.
+   * Scope "agent": the pilot session (this.sessionID), its descendants in session_v2,
+   * or a session marked as delegated by opencode-sessions-plugin (agent-sessions.json).
+   * Registry/DB errors fail closed: only already-trusted paths remain, with a warning.
    */
   private async isCardSessionAllowed(sessionID: string): Promise<boolean> {
     if (this.cfg.permissionSessionScope === "all") return true;
     const sid = String(sessionID ?? "").trim();
     if (!sid) return false;
     const pilot = String(this.sessionID ?? "").trim();
+    if (pilot && sid === pilot) return true;
+    if (this.isDelegatedSession(sid)) return true;
     if (!pilot) return false;
-    if (sid === pilot) return true;
     try {
       const parents = await this.getSessionParentsCached();
       return isSessionDescendantOf(parents, sid, pilot);

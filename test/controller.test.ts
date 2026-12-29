@@ -30,6 +30,8 @@ function makeHarness() {
     prompt: {},
     permissionCardTtlMs: 600_000,
     permissionSessionScope: "agent",
+    delegatedSessionsFile: join(dir, ".tg-agent", "agent-sessions.json"),
+    delegatedSessionsTtlMs: 7 * 24 * 60 * 60 * 1000,
     namespace: "",
     archiveMaxBytes: 0,
     archiveRetentionDays: 0,
@@ -3856,6 +3858,113 @@ test("permission/form scope fails closed on DB error: pilot only and a warning",
   } finally {
     console.warn = origWarn;
     await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("permission/form cards allow delegated-sessions registry entries and reject removed/stale ones", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "s1";
+    const file = join(h.ctx.location.directory, "delegated-registry.json");
+    h.agent.cfg.delegatedSessionsFile = file;
+    const writeReg = (sessions: Record<string, any>) =>
+      writeFileSync(file, JSON.stringify({ version: 1, updatedAt: Date.now(), sessions }), "utf8");
+    const ask = (id: string, sessionID: string) =>
+      h.agent.handleEvent({
+        type: "permission.asked",
+        data: { id, sessionID, action: "shell", resources: [id] },
+      });
+    const cards = () => h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+
+    const now = Date.now();
+    writeReg({ ses_delegated: { updatedAt: now, title: "Delegated task" } });
+    await ask("d-perm", "ses_delegated");
+    assert.equal(cards().length, 1);
+    assert.ok(h.agent.permByRequest.has("d-perm"));
+    await h.agent.handleEvent({
+      type: "form.created",
+      data: { form: { id: "d-form", sessionID: "ses_delegated", title: "Delegated form", fields: [{ key: "x", required: true }] } },
+    });
+    assert.ok(h.agent.forms.has("d-form"));
+    assert.ok(h.sent.some((s) => /Delegated form/.test(s.text)));
+
+    // rewriting the same file (size/mtime change) removes the entry -> cache reloads, session rejected
+    writeReg({});
+    const before = h.sent.length;
+    await ask("d-gone", "ses_delegated");
+    assert.equal(h.sent.length, before);
+    assert.equal(h.agent.permByRequest.has("d-gone"), false);
+
+    // stale entry older than TTL -> rejected
+    writeReg({ ses_stale: { updatedAt: now - h.agent.cfg.delegatedSessionsTtlMs - 1000 } });
+    await ask("d-stale", "ses_stale");
+    assert.equal(h.sent.length, before);
+    assert.equal(h.agent.permByRequest.has("d-stale"), false);
+
+    // TTL 0 disables expiry: a very old entry is still accepted
+    h.agent.cfg.delegatedSessionsTtlMs = 0;
+    writeReg({ ses_old_ok: { updatedAt: now - 365 * 24 * 60 * 60 * 1000 } });
+    await ask("d-old-ok", "ses_old_ok");
+    assert.equal(cards().length, 2);
+    assert.ok(h.agent.permByRequest.has("d-old-ok"));
+
+    // deleted registry file -> no delegated sessions
+    h.agent.cfg.delegatedSessionsTtlMs = 7 * 24 * 60 * 60 * 1000;
+    rmSync(file);
+    const beforeDel = h.sent.length;
+    await ask("d-after-delete", "ses_old_ok");
+    assert.equal(h.sent.length, beforeDel);
+    await h.agent.stop();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("delegated-sessions registry read errors fail closed (pilot works, delegated ignored, warning)", async () => {
+  const h = makeHarness();
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: any[]) => warnings.push(args.join(" "));
+  try {
+    h.agent.sessionID = "s1";
+    const file = join(h.ctx.location.directory, ".tg-agent", "agent-sessions.json");
+    mkdirSync(join(h.ctx.location.directory, ".tg-agent"), { recursive: true });
+    writeFileSync(file, "{ broken json", "utf8");
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "corrupt-pilot", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    assert.ok(h.agent.permByRequest.has("corrupt-pilot"));
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "corrupt-delegated", sessionID: "ses_delegated", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(h.agent.permByRequest.has("corrupt-delegated"), false);
+    assert.equal(h.sent.filter((s) => /Запрос разрешения/.test(s.text)).length, 1);
+    assert.ok(
+      warnings.some((w) => /delegated sessions registry: cannot read/.test(w) && /ignoring delegated sessions/.test(w)),
+      warnings.join("\n"),
+    );
+
+    // identical corrupt file (same mtime/size) stays cached -> registry warning is not repeated
+    const registryWarns = warnings.filter((w) => /delegated sessions registry/.test(w)).length;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "corrupt-delegated2", sessionID: "ses_delegated", action: "shell", resources: ["ls"] },
+    });
+    assert.equal(warnings.filter((w) => /delegated sessions registry/.test(w)).length, registryWarns);
+
+    // scope "all" still forwards regardless of the corrupt registry
+    h.agent.cfg.permissionSessionScope = "all";
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "all-any", sessionID: "some-other", action: "shell", resources: ["ls"] },
+    });
+    assert.ok(h.agent.permByRequest.has("all-any"));
+    await h.agent.stop();
+  } finally {
+    console.warn = origWarn;
     h.cleanup();
   }
 });

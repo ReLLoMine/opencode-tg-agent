@@ -30,7 +30,7 @@ import {
 } from "../src/pure.ts";
 import { MessageArchive } from "../src/archive.ts";
 import { loadConfig } from "../src/config.ts";
-import { isSessionDescendantOf } from "../src/sessions.ts";
+import { isSessionDescendantOf, parseDelegatedSessionsRegistry } from "../src/sessions.ts";
 
 test("splitText respects limit and prefers boundaries", () => {
   assert.deepEqual(splitText("hello"), ["hello"]);
@@ -898,6 +898,16 @@ test("loadConfig validates nullable/empty numeric options and clamps typingInter
       () => loadConfig({ tokenFile, permissionSessionScope: "owner" }, dir),
       /permissionSessionScope must be "agent" or "all"/,
     );
+    assert.equal(cfg.delegatedSessionsFile, join(dir, ".tg-agent", "agent-sessions.json"));
+    assert.equal(cfg.delegatedSessionsTtlMs, 7 * 24 * 60 * 60 * 1000);
+    assert.equal(
+      loadConfig({ tokenFile, delegatedSessionsFile: ".tg-agent/custom.json" }, dir).delegatedSessionsFile,
+      join(dir, ".tg-agent", "custom.json"),
+    );
+    assert.equal(loadConfig({ tokenFile, delegatedSessionsFile: "/abs/agent-sessions.json" }, dir).delegatedSessionsFile, "/abs/agent-sessions.json");
+    assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: 0 }, dir).delegatedSessionsTtlMs, 0);
+    assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: 5000 }, dir).delegatedSessionsTtlMs, 5000);
+    assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: "bad" }, dir).delegatedSessionsTtlMs, 7 * 24 * 60 * 60 * 1000);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -942,4 +952,23 @@ test("isSessionDescendantOf follows parent_id chains and is cycle-safe", () => {
   assert.equal(isSessionDescendantOf(parents, "missing", "pilot"), false);
   assert.equal(isSessionDescendantOf(parents, "pilot", "pilot"), false);
   assert.equal(isSessionDescendantOf(parents, "loop-a", "pilot"), false);
+});
+
+test("parseDelegatedSessionsRegistry reads sessions map and normalizes timestamps", () => {
+  const m = parseDelegatedSessionsRegistry({
+    version: 1,
+    sessions: {
+      a: { updatedAt: 1700000000000, title: "x" },
+      b: 1700000000,
+      c: { updatedAt: "bad" },
+      d: null,
+    },
+  });
+  assert.equal(m.get("a"), 1700000000000);
+  assert.equal(m.get("b"), 1700000000000);
+  assert.equal(m.has("c"), false);
+  assert.equal(m.has("d"), false);
+  assert.equal(m.size, 2);
+  assert.equal(parseDelegatedSessionsRegistry(null).size, 0);
+  assert.equal(parseDelegatedSessionsRegistry({ sessions: [] }).size, 0);
 });

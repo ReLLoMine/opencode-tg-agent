@@ -204,6 +204,29 @@ export function isSessionDescendantOf(
 }
 
 /**
+ * Parse delegated-sessions registry written by opencode-sessions-plugin:
+ * `{ version, updatedAt, sessions: { <id>: { updatedAt, ... } } }` -> id -> updatedAt (ms).
+ */
+export function parseDelegatedSessionsRegistry(raw: unknown): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const sessions = (raw as Record<string, unknown>).sessions;
+  if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) return out;
+  for (const [key, value] of Object.entries(sessions as Record<string, unknown>)) {
+    const id = key.trim();
+    if (!id) continue;
+    let updatedAt: number | undefined;
+    if (typeof value === "number") {
+      updatedAt = normalizeTs(value);
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      updatedAt = normalizeTs((value as Record<string, unknown>).updatedAt);
+    }
+    if (updatedAt !== undefined) out.set(id, updatedAt);
+  }
+  return out;
+}
+
+/**
  * Merge live OpenCode sessions with the bot's KV history: live data wins on
  * timestamps/title, history supplies labels and sessions missing from the DB.
  * The current bot session is always included and the list is newest first.

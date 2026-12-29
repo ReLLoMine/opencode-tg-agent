@@ -30,6 +30,10 @@ export interface AgentConfig {
   permissionCardTtlMs: number;
   /** Forward permission/form cards only for agent-owned sessions (pilot + descendants) or all sessions. */
   permissionSessionScope: "agent" | "all";
+  /** Registry of sessions delegated via opencode-sessions-plugin sessions_prompt. */
+  delegatedSessionsFile: string;
+  /** TTL for delegated-session registry entries in ms (default 7 days; 0 disables TTL). */
+  delegatedSessionsTtlMs: number;
   ownerChatId?: number;
   namespace: string;
   archiveMaxBytes: number;
@@ -46,6 +50,7 @@ export const DEFAULT_STATUS_REACTIONS = {
 } as const;
 
 export const DEFAULT_PASS_REACTION = "✍";
+export const DEFAULT_DELEGATED_SESSIONS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function resolveReactionEmoji(optionPath: string, value: unknown, fallback: string): string {
   if (value === undefined) return fallback;
@@ -227,6 +232,18 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
     prompt,
     permissionCardTtlMs: Number(opts.permissionCardTtlMs) >= 0 ? Number(opts.permissionCardTtlMs) : 10 * 60_000,
     permissionSessionScope,
+    delegatedSessionsFile:
+      typeof opts.delegatedSessionsFile === "string" && opts.delegatedSessionsFile.trim()
+        ? absPath(opts.delegatedSessionsFile.trim(), locationDir)
+        : join(locationDir, ".tg-agent", "agent-sessions.json"),
+    delegatedSessionsTtlMs: (() => {
+      const raw = opts.delegatedSessionsTtlMs;
+      if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) {
+        return DEFAULT_DELEGATED_SESSIONS_TTL_MS;
+      }
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : DEFAULT_DELEGATED_SESSIONS_TTL_MS;
+    })(),
     ownerChatId:
       opts.ownerChatId !== undefined &&
       opts.ownerChatId !== null &&

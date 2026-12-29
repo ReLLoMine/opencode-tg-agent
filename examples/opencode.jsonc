@@ -12,6 +12,8 @@
         "archiveFile": ".tg-agent/archive.jsonl",
         "messageDebounceMs": 1500,
         "permissionSessionScope": "agent",
+        "delegatedSessionsFile": ".tg-agent/agent-sessions.json",
+        "delegatedSessionsTtlMs": 604800000,
         "reactions": { "working": "🤔", "queued": "🥱", "error": "🤡" },
         "passReactionEmoji": "✍",
         "passReactionTtlMs": 5000
