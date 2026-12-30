@@ -801,6 +801,7 @@ export class TgAgent {
         await this.handlePermissionAsked(d);
         return;
       case "permission.replied":
+      case "permission.rejected":
         await this.handlePermissionReplied(d);
         return;
       case "form.created":
@@ -1592,7 +1593,15 @@ export class TgAgent {
         await this.deleteCards(card.cards);
         this.forgetPermissionCard(token);
       } catch (e) {
-        await answer(`Ошибка: ${describeError(e)}`);
+        const detail = describeError(e);
+        if (/not\s*found|does\s*not\s*exist|unknown\s+(?:permission|request)|already\s+(?:resolved|answered|processed)/i.test(detail)) {
+          // Request is already gone (answered elsewhere/expired/duplicate card): drop every copy silently.
+          card.settled = true;
+          await this.cleanupPermissionRequest(card.requestID);
+          await answer("Устарело.");
+        } else {
+          await answer(`Ошибка: ${detail}`);
+        }
       }
       return;
     }
@@ -2135,6 +2144,26 @@ export class TgAgent {
     this.permissionCards.delete(token);
   }
 
+  /** Remove every card (and routing/timers) for a requestID, including legacy duplicate cards. */
+  private async cleanupPermissionRequest(requestID: string): Promise<void> {
+    if (!requestID) return;
+    const tokens = new Set<string>();
+    const mapped = this.permByRequest.get(requestID);
+    if (mapped) tokens.add(mapped);
+    for (const [token, card] of this.permissionCards) {
+      if (card.requestID === requestID) tokens.add(token);
+    }
+    this.permByRequest.delete(requestID);
+    for (const token of tokens) {
+      const card = this.permissionCards.get(token);
+      if (!card) continue;
+      card.settled = true;
+      this.clearPermissionTimer(token);
+      this.permissionCards.delete(token);
+      if (card.cards.length > 0) await this.deleteCards(card.cards);
+    }
+  }
+
   /** Drop settled/expired cards and evict the oldest unresolved cards when the cap is exceeded. */
   private prunePermissionCards(): void {
     const ttl = this.cfg.permissionCardTtlMs;
@@ -2286,6 +2315,13 @@ export class TgAgent {
     }
     if (!(await this.isCardSessionAllowed(sessionID))) return;
     this.prunePermissionCards();
+    const existingToken = this.permByRequest.get(requestID);
+    if (existingToken) {
+      const existing = this.permissionCards.get(existingToken);
+      if (existing && !existing.settled) return; // duplicate permission.asked for a live card
+      this.forgetPermissionCard(existingToken);
+      this.permByRequest.delete(requestID);
+    }
     const action = String(d.action ?? d.permission?.action ?? "action");
     const resources: string[] = Array.isArray(d.resources)
       ? d.resources.map(String)
@@ -2329,19 +2365,10 @@ export class TgAgent {
   }
 
   private async handlePermissionReplied(d: any): Promise<void> {
-    const requestID = String(d.requestID ?? d.id ?? "");
-    const token = this.permByRequest.get(requestID);
-    if (!token) return;
-    const card = this.permissionCards.get(token);
-    if (!card) {
-      this.permByRequest.delete(requestID);
-      return;
-    }
-    this.clearPermissionTimer(token);
-    card.settled = true;
-    // Answered from TUI/another side (or already settled): remove every copy of the card.
-    await this.deleteCards(card.cards);
-    this.forgetPermissionCard(token);
+    const requestID = String(d.requestID ?? d.id ?? d.permissionID ?? d.permission?.id ?? "");
+    if (!requestID) return;
+    // Answered from TUI/another side, rejected or already settled: remove every copy of the card(s).
+    await this.cleanupPermissionRequest(requestID);
   }
 
   // ------------------------------------------------------------------ forms

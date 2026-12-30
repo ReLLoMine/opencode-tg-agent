@@ -3968,3 +3968,121 @@ test("delegated-sessions registry read errors fail closed (pilot works, delegate
     h.cleanup();
   }
 });
+
+test("duplicate permission.asked for the same requestID does not create a second card", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "s1";
+    for (let i = 0; i < 3; i++) {
+      await h.agent.handleEvent({
+        type: "permission.asked",
+        data: { id: "req-dup", sessionID: "s1", action: "shell", resources: ["ls"] },
+      });
+    }
+    const cards = h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(cards.length, 1);
+    assert.equal(h.agent.permissionCards.size, 1);
+    assert.equal(h.agent.permByRequest.size, 1);
+    const token = [...h.agent.permissionCards.keys()][0];
+    assert.equal(h.agent.permByRequest.get("req-dup"), token);
+
+    await h.agent.handleEvent({
+      type: "permission.replied",
+      data: { sessionID: "s1", requestID: "req-dup", reply: "once" },
+    });
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === cards[0].messageId));
+  } finally {
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("permission callback 'not found' reply removes stale card and answers Устарело.", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "s1";
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-gone", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    const card = h.sent.find((s) => /Запрос разрешения/.test(s.text))!;
+    const token = String(card.opts.keyboard[0][0].callback_data).split(":")[1];
+    h.ctx.permission.reply = async () => {
+      throw new Error("Permission request not found: per_gone");
+    };
+    await h.agent.handleCallback({
+      id: "cb-gone",
+      data: `p:${token}:once`,
+      message: { chat: { id: 200 }, message_id: card.messageId },
+      from: { id: 7 },
+    });
+    assert.ok(h.callbacks.includes("cb-gone:Устарело."), h.callbacks.join("\n"));
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === card.messageId));
+    assert.equal(h.sent.some((s) => /Ошибка:/.test(s.text)), false);
+
+    // Non-"not found" reply errors keep the previous behavior: show the error and leave the card intact.
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-net", sessionID: "s1", action: "shell", resources: ["pwd"] },
+    });
+    const card2 = [...h.sent].reverse().find((s) => /Запрос разрешения/.test(s.text))!;
+    const token2 = String(card2.opts.keyboard[0][0].callback_data).split(":")[1];
+    h.ctx.permission.reply = async () => {
+      throw new Error("network boom");
+    };
+    await h.agent.handleCallback({
+      id: "cb-net",
+      data: `p:${token2}:once`,
+      message: { chat: { id: 200 }, message_id: card2.messageId },
+      from: { id: 7 },
+    });
+    assert.ok(h.callbacks.includes("cb-net:Ошибка: network boom"), h.callbacks.join("\n"));
+    assert.equal(h.agent.permissionCards.size, 1);
+    assert.equal(h.agent.permByRequest.has("req-net"), true);
+  } finally {
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("permission.rejected removes cards and cleans every card with the same requestID", async () => {
+  const h = makeHarness();
+  try {
+    h.agent.sessionID = "s1";
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-rej", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    const card = h.sent.find((s) => /Запрос разрешения/.test(s.text))!;
+    const token = String(card.opts.keyboard[0][0].callback_data).split(":")[1];
+    // Simulate a legacy duplicate card with another token but the same requestID.
+    h.agent.permissionCards.set("dup2", {
+      token: "dup2",
+      requestID: "req-rej",
+      sessionID: "s1",
+      action: "shell",
+      resources: ["ls"],
+      cards: [{ chatId: 200, messageId: 9999 }],
+      settled: false,
+      createdAt: Date.now(),
+    });
+    await h.agent.handleEvent({
+      type: "permission.rejected",
+      data: { sessionID: "s1", requestID: "req-rej", reply: "reject" },
+    });
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.equal(h.agent.permissionTimers.size, 0);
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === card.messageId));
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === 9999));
+    assert.equal(h.agent.permByRequest.has("req-rej"), false);
+    void token;
+  } finally {
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
