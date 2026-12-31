@@ -32,6 +32,8 @@ function makeHarness() {
     permissionSessionScope: "agent",
     delegatedSessionsFile: join(dir, ".tg-agent", "agent-sessions.json"),
     delegatedSessionsTtlMs: 7 * 24 * 60 * 60 * 1000,
+    serviceFile: join(dir, "service.json"),
+    logFile: join(dir, ".tg-agent", "tg-agent.log"),
     namespace: "",
     archiveMaxBytes: 0,
     archiveRetentionDays: 0,
@@ -4083,6 +4085,191 @@ test("permission.rejected removes cards and cleans every card with the same requ
     void token;
   } finally {
     await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("permission callback falls back to HTTP reply across locations; 404 stale, 500 keeps card", async () => {
+  const h = makeHarness();
+  const origFetch = globalThis.fetch;
+  try {
+    h.agent.sessionID = "s1";
+    writeFileSync(h.cfg.serviceFile, JSON.stringify({ url: "http://127.0.0.1:4096", password: "svc-secret" }), "utf8");
+    const calls: Array<{ url: string; init: any }> = [];
+    globalThis.fetch = (async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      return new Response(null, { status: 204 });
+    }) as any;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-http", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    const card = h.sent.filter((s) => /Запрос разрешения/.test(s.text)).at(-1)!;
+    const token = String(card.opts.keyboard[0][0].callback_data).split(":")[1];
+    h.ctx.permission.reply = async () => {
+      throw new Error("Permission request not found: per_http");
+    };
+    await h.agent.handleCallback({
+      id: "cb-http",
+      data: `p:${token}:once`,
+      message: { chat: { id: 200 }, message_id: card.messageId },
+      from: { id: 7 },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:4096/api/session/s1/permission/req-http/reply");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.headers.Authorization, "Basic " + Buffer.from("opencode:svc-secret").toString("base64"));
+    assert.deepEqual(JSON.parse(calls[0].init.body), { decision: "once" });
+    assert.ok(h.callbacks.includes("cb-http:Готово"), h.callbacks.join("\n"));
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === card.messageId));
+
+    // HTTP 404 => stale cleanup + "Устарело."
+    globalThis.fetch = (async () => new Response(null, { status: 404 })) as any;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-http-404", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    const card404 = h.sent.filter((s) => /Запрос разрешения/.test(s.text)).at(-1)!;
+    const token404 = String(card404.opts.keyboard[0][0].callback_data).split(":")[1];
+    await h.agent.handleCallback({
+      id: "cb-404",
+      data: `p:${token404}:once`,
+      message: { chat: { id: 200 }, message_id: card404.messageId },
+      from: { id: 7 },
+    });
+    assert.ok(h.callbacks.includes("cb-404:Устарело."), h.callbacks.join("\n"));
+    assert.equal(h.agent.permissionCards.size, 0);
+    assert.equal(h.agent.permByRequest.size, 0);
+    assert.ok(h.deleted.some((d) => d.chatId === 200 && d.messageId === card404.messageId));
+
+    // HTTP 500 => show error, keep the card for retry
+    globalThis.fetch = (async () => new Response("boom", { status: 500, statusText: "Internal Server Error" })) as any;
+    await h.agent.handleEvent({
+      type: "permission.asked",
+      data: { id: "req-http-500", sessionID: "s1", action: "shell", resources: ["ls"] },
+    });
+    const card500 = h.sent.filter((s) => /Запрос разрешения/.test(s.text)).at(-1)!;
+    const token500 = String(card500.opts.keyboard[0][0].callback_data).split(":")[1];
+    await h.agent.handleCallback({
+      id: "cb-500",
+      data: `p:${token500}:once`,
+      message: { chat: { id: 200 }, message_id: card500.messageId },
+      from: { id: 7 },
+    });
+    assert.ok(h.callbacks.includes("cb-500:Ошибка: HTTP 500 Internal Server Error"), h.callbacks.join("\n"));
+    assert.equal(h.agent.permissionCards.size, 1);
+    assert.equal(h.agent.permByRequest.has("req-http-500"), true);
+
+    // service.json password must never appear in the warn log
+    const log = existsSync(h.cfg.logFile) ? readFileSync(h.cfg.logFile, "utf8") : "";
+    assert.ok(!log.includes("svc-secret"));
+  } finally {
+    globalThis.fetch = origFetch;
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("reconcilePendingPermissions recreates cards for pilot + delegated sessions with session context", async () => {
+  const h = makeHarness();
+  const origFetch = globalThis.fetch;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(h.cfg.sessionsDb!);
+    db.exec("CREATE TABLE session_v2 (id text PRIMARY KEY, title text, directory text)");
+    const ins = db.prepare("INSERT INTO session_v2 (id, title, directory) VALUES (?, ?, ?)");
+    ins.run("s1", "Telegram Agent", "/work/Assistant");
+    ins.run("ses_del", "Delegated Task", "/work/Other");
+    db.close();
+    h.agent.sessionID = "s1";
+    h.agent.leaseHeld = true;
+    const now = Date.now();
+    mkdirSync(join(h.ctx.location.directory, ".tg-agent"), { recursive: true });
+    writeFileSync(
+      h.cfg.delegatedSessionsFile,
+      JSON.stringify({
+        version: 1,
+        updatedAt: now,
+        sessions: {
+          ses_del: { updatedAt: now, title: "Delegated Task" },
+          ses_stale: { updatedAt: now - h.agent.cfg.delegatedSessionsTtlMs - 1000 },
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(h.cfg.serviceFile, JSON.stringify({ url: "http://127.0.0.1:4096", password: "svc-secret" }), "utf8");
+    const requested: string[] = [];
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      requested.push(u);
+      if (u.endsWith("/api/session/s1/permission")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "per_pilot", sessionID: "s1", action: "shell", resources: ["ls"], save: true }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u.endsWith("/api/session/ses_del/permission")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "per_del", sessionID: "ses_del", action: "edit", resources: ["a.ts"] }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as any;
+
+    await h.agent.reconcilePendingPermissions();
+    assert.deepEqual(
+      requested.map((u) => u.split("/").at(-2)).sort(),
+      ["s1", "ses_del"],
+      "only pilot + active delegated sessions are queried (stale TTL entry skipped)",
+    );
+    assert.equal(h.agent.permissionCards.size, 2);
+    assert.ok(h.agent.permByRequest.has("per_pilot"));
+    assert.ok(h.agent.permByRequest.has("per_del"));
+    const cards = h.sent.filter((s) => /Запрос разрешения/.test(s.text));
+    assert.equal(cards.length, 2);
+    const pilotCard = cards.find((c) => /Действие: shell/.test(c.text))!;
+    assert.match(pilotCard.text, /Сессия: Telegram Agent \(s1\)/);
+    assert.match(pilotCard.text, /Каталог: \/work\/Assistant/);
+    const delCard = cards.find((c) => /Действие: edit/.test(c.text))!;
+    assert.match(delCard.text, /Сессия: Delegated Task \(ses_del\)/);
+    assert.match(delCard.text, /Каталог: \/work\/Other/);
+
+    // Second reconcile deduplicates by requestID and does not resend cards.
+    await h.agent.reconcilePendingPermissions();
+    assert.equal(h.agent.permissionCards.size, 2);
+    assert.equal(h.sent.filter((s) => /Запрос разрешения/.test(s.text)).length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    await h.agent.stop().catch(() => undefined);
+    h.cleanup();
+  }
+});
+
+test("warn() writes to .tg-agent/tg-agent.log with redaction, throttling and rotation", () => {
+  const h = makeHarness();
+  try {
+    h.agent.warn("token 123:abc failed");
+    const first = readFileSync(h.cfg.logFile, "utf8");
+    assert.match(first, /\[tg-agent\] token \*\*\* failed/);
+    assert.ok(!first.includes("123:abc"));
+    const linesBefore = first.trim().split("\n").length;
+    h.agent.warn("token 123:abc failed"); // identical warning right away: throttled
+    assert.equal(readFileSync(h.cfg.logFile, "utf8").trim().split("\n").length, linesBefore);
+
+    writeFileSync(h.cfg.logFile, "x".repeat(600 * 1024), "utf8");
+    h.agent.warn("rotated warning");
+    assert.ok(existsSync(h.cfg.logFile + ".1"));
+    assert.ok(!readFileSync(h.cfg.logFile + ".1", "utf8").includes("rotated warning"));
+    const fresh = readFileSync(h.cfg.logFile, "utf8");
+    assert.match(fresh, /rotated warning/);
+    assert.ok(fresh.length < 600 * 1024);
+  } finally {
     h.cleanup();
   }
 });

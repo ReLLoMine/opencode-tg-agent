@@ -1,6 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { expandHome, type AgentConfig } from "./config.ts";
@@ -57,9 +67,17 @@ import {
   normalizeSessionHistory,
   normalizeTs,
   parseDelegatedSessionsRegistry,
+  readSessionContextFromDb,
   readSessionParentsFromDb,
   readSessionsFromDb,
+  type SessionContext,
 } from "./sessions.ts";
+import {
+  listPendingPermissionsHttp,
+  readServiceInfo,
+  replyPermissionHttp,
+  type PendingPermissionItem,
+} from "./opencode-service.ts";
 import type {
   Access,
   ArchivedMsg,
@@ -94,6 +112,9 @@ const STICKER_PREVIEW_CACHE_MAX = 500;
 const CURRENT_REACTION_MAX = 1_000;
 const AGENT_REACTION_KEYS_MAX = 1_000;
 const SESSION_PARENT_CACHE_TTL_MS = 30_000;
+const PERMISSION_RECONCILE_MS = 5 * 60_000;
+const LOG_MAX_BYTES = 512 * 1024;
+const LOG_DUP_WINDOW_MS = 5_000;
 
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
   map.delete(key);
@@ -254,6 +275,8 @@ export class TgAgent {
     parents: Map<string, string | null>;
     error?: string;
   };
+  private reconcileInFlight = false;
+  private lastWarnFile?: { text: string; at: number };
   /** mtime/size cache of the delegated-sessions registry written by opencode-sessions-plugin. */
   private delegatedSessionsCache?: {
     path: string;
@@ -286,7 +309,49 @@ export class TgAgent {
   }
 
   warn(...args: unknown[]): void {
-    console.warn("[tg-agent]", ...this.redactArgs(args));
+    const redacted = this.redactArgs(args);
+    console.warn("[tg-agent]", ...redacted);
+    this.writeWarnFile(redacted);
+  }
+
+  /** Append warns to <project>/.tg-agent/tg-agent.log with size rotation and duplicate throttling. */
+  private writeWarnFile(redacted: unknown[]): void {
+    try {
+      const file = this.cfg.logFile;
+      if (!file) return;
+      const line = redacted
+        .map((a) => {
+          if (typeof a === "string") return a;
+          if (a instanceof Error) return a.message;
+          try {
+            return JSON.stringify(a);
+          } catch {
+            return String(a);
+          }
+        })
+        .join(" ");
+      const now = Date.now();
+      if (this.lastWarnFile && this.lastWarnFile.text === line && now - this.lastWarnFile.at < LOG_DUP_WINDOW_MS) return;
+      this.lastWarnFile = { text: line, at: now };
+      mkdirSync(dirname(file), { recursive: true });
+      try {
+        const st = statSync(file);
+        if (st.size >= LOG_MAX_BYTES) {
+          const rotated = `${file}.1`;
+          try {
+            if (existsSync(rotated)) unlinkSync(rotated);
+          } catch {
+            // ignore
+          }
+          renameSync(file, rotated);
+        }
+      } catch {
+        // file does not exist yet
+      }
+      appendFileSync(file, `${new Date(now).toISOString()} [tg-agent] ${line}\n`, "utf8");
+    } catch {
+      // never let diagnostics logging break the agent
+    }
   }
 
   private get ctxSession() {
@@ -339,6 +404,11 @@ export class TgAgent {
     void this.eventLoop();
     void this.pollLoop();
     this.scheduleKeepAlive();
+    const reconcileIv = setInterval(() => {
+      if (this.leaseHeld && !this.stopped) void this.reconcilePendingPermissions();
+    }, PERMISSION_RECONCILE_MS);
+    reconcileIv.unref?.();
+    this.timers.push(reconcileIv);
     void this.setupBotInfo();
   }
 
@@ -696,10 +766,12 @@ export class TgAgent {
     const kv = this.ctx.storage;
     const now = Date.now();
     const cur = (await kv.get(this.kk(K_LEASE)).catch(() => undefined)) as { owner?: string; at?: number } | undefined;
+    const wasHeld = this.leaseHeld;
     if (!cur || cur.owner === this.ownerId || now - (cur.at ?? 0) > LEASE_TTL_MS) {
       await kv.set(this.kk(K_LEASE), { owner: this.ownerId, at: now }).catch(() => undefined);
       this.leaseHeld = true;
       this.pollerBeatAt = now;
+      if (!wasHeld && !this.stopped) void this.reconcilePendingPermissions();
       return true;
     }
     this.leaseHeld = false;
@@ -1584,21 +1656,34 @@ export class TgAgent {
         return void (await answer("Устарело."));
       }
       if (choice !== "once" && choice !== "always" && choice !== "reject") return void (await answer("Неизвестное действие."));
-      try {
-        await this.ctx.permission.reply({ sessionID: card.sessionID, requestID: card.requestID, decision: choice });
+      const finishOk = async () => {
         card.settled = true;
         this.clearPermissionTimer(token);
         await answer("Готово");
-        // Remove every copy of the card instead of leaving a "resolved" bubble behind.
-        await this.deleteCards(card.cards);
-        this.forgetPermissionCard(token);
+        // Remove every copy of the card (and any legacy duplicates for this request).
+        await this.cleanupPermissionRequest(card.requestID);
+      };
+      try {
+        await this.ctx.permission.reply({ sessionID: card.sessionID, requestID: card.requestID, decision: choice });
+        await finishOk();
       } catch (e) {
         const detail = describeError(e);
         if (/not\s*found|does\s*not\s*exist|unknown\s+(?:permission|request)|already\s+(?:resolved|answered|processed)/i.test(detail)) {
-          // Request is already gone (answered elsewhere/expired/duplicate card): drop every copy silently.
-          card.settled = true;
-          await this.cleanupPermissionRequest(card.requestID);
-          await answer("Устарело.");
+          // ctx.permission.reply resolves only in the plugin's own location; fall back to HTTP API,
+          // which resolves permissions by sessionID in any location.
+          const service = readServiceInfo(this.cfg.serviceFile);
+          const http = await replyPermissionHttp(service, card.sessionID, card.requestID, choice);
+          if (http.kind === "ok") {
+            await finishOk();
+          } else if (http.kind === "not_found" || http.kind === "unavailable") {
+            // Request is gone (or service.json unavailable -> old behavior): drop every copy silently.
+            card.settled = true;
+            await this.cleanupPermissionRequest(card.requestID);
+            await answer("Устарело.");
+          } else {
+            this.warn(`permission HTTP reply failed for ${card.requestID}: ${http.detail}`);
+            await answer(`Ошибка: ${http.detail}`);
+          }
         } else {
           await answer(`Ошибка: ${detail}`);
         }
@@ -2200,10 +2285,13 @@ export class TgAgent {
     this.forgetPermissionCard(token);
   }
 
-  private async permissionText(card: PermissionCard, suffix?: string): Promise<string> {
+  private permissionText(card: PermissionCard, context?: SessionContext, suffix?: string): string {
     const brief = card.resources.length ? shortenForCard(card.resources.join("\n"), 3, 300) : "";
+    const sessionLabel = context?.title ? `${context.title} (${card.sessionID})` : card.sessionID;
     const head = [
       "🔐 Запрос разрешения",
+      `Сессия: ${shortenForCard(sessionLabel, 1, 120)}`,
+      ...(context?.directory ? [`Каталог: ${shortenForCard(context.directory, 1, 160)}`] : []),
       `Действие: ${card.action}`,
       ...(brief ? [`Суть:\n${brief}`] : []),
     ].join("\n");
@@ -2281,6 +2369,55 @@ export class TgAgent {
     return ttl <= 0 || now - updatedAt <= ttl;
   }
 
+  /** Active (non-expired) delegated session IDs from agent-sessions.json. */
+  private activeDelegatedSessionIds(now: number = Date.now()): string[] {
+    const ttl = this.cfg.delegatedSessionsTtlMs;
+    const out: string[] = [];
+    for (const [id, updatedAt] of this.loadDelegatedSessions()) {
+      if (ttl <= 0 || now - updatedAt <= ttl) out.push(id);
+    }
+    return out;
+  }
+
+  /**
+   * Reconcile pending permissions lost across plugin hot-reload/events:
+   * HTTP GET for pilot + delegated sessions, create missing cards (dedup by requestID).
+   */
+  private async reconcilePendingPermissions(): Promise<void> {
+    if (this.stopped || !this.leaseHeld || this.reconcileInFlight) return;
+    this.reconcileInFlight = true;
+    try {
+      const service = readServiceInfo(this.cfg.serviceFile);
+      if (!service) return;
+      const sessionIDs = new Set<string>();
+      const pilot = String(this.sessionID ?? "").trim();
+      if (pilot) sessionIDs.add(pilot);
+      for (const id of this.activeDelegatedSessionIds()) sessionIDs.add(id);
+      for (const sid of sessionIDs) {
+        if (this.stopped || !this.leaseHeld) return;
+        let pending: PendingPermissionItem[];
+        try {
+          pending = await listPendingPermissionsHttp(service, sid);
+        } catch (e) {
+          this.warn(`permission reconcile failed for ${sid}:`, describeError(e));
+          continue;
+        }
+        for (const item of pending) {
+          if (this.stopped || !this.leaseHeld) return;
+          if (!(await this.isCardSessionAllowed(item.sessionID))) continue;
+          await this.createPermissionCard({
+            requestID: item.requestID,
+            sessionID: item.sessionID,
+            action: item.action,
+            resources: item.resources,
+          });
+        }
+      }
+    } finally {
+      this.reconcileInFlight = false;
+    }
+  }
+
   /**
    * Whether permission/form cards may be forwarded for this session.
    * Scope "agent": the pilot session (this.sessionID), its descendants in session_v2,
@@ -2306,28 +2443,22 @@ export class TgAgent {
     }
   }
 
-  private async handlePermissionAsked(d: any): Promise<void> {
-    const requestID = String(d.requestID ?? d.id ?? d.permissionID ?? d.permission?.id ?? "");
-    const sessionID = String(d.sessionID ?? d.permission?.sessionID ?? "");
-    if (!requestID || !sessionID) {
-      this.warn("permission.asked without request/session id:", Object.keys(d ?? {}).join(","));
-      return;
-    }
-    if (!(await this.isCardSessionAllowed(sessionID))) return;
+  /** Create/send a permission card unless a live card for requestID already exists. */
+  private async createPermissionCard(input: {
+    requestID: string;
+    sessionID: string;
+    action: string;
+    resources: string[];
+  }): Promise<void> {
+    const { requestID, sessionID, action, resources } = input;
     this.prunePermissionCards();
     const existingToken = this.permByRequest.get(requestID);
     if (existingToken) {
       const existing = this.permissionCards.get(existingToken);
-      if (existing && !existing.settled) return; // duplicate permission.asked for a live card
+      if (existing && !existing.settled) return; // duplicate permission.asked/GET for a live card
       this.forgetPermissionCard(existingToken);
       this.permByRequest.delete(requestID);
     }
-    const action = String(d.action ?? d.permission?.action ?? "action");
-    const resources: string[] = Array.isArray(d.resources)
-      ? d.resources.map(String)
-      : Array.isArray(d.permission?.resources)
-        ? d.permission.resources.map(String)
-        : [];
     const token = shortToken();
     const card: PermissionCard = {
       token,
@@ -2341,12 +2472,15 @@ export class TgAgent {
     };
     this.permissionCards.set(token, card);
     this.permByRequest.set(requestID, token);
+    const context = await readSessionContextFromDb(this.cfg.sessionsDb || defaultOpenCodeDbPath(), sessionID).catch(
+      () => undefined,
+    );
     const keyboard: InlineKeyboard = [[
       { text: "✅ Один раз", callback_data: `p:${token}:once` },
       { text: "♾ Всегда", callback_data: `p:${token}:always` },
       { text: "❌ Отклонить", callback_data: `p:${token}:reject` },
     ]];
-    const text = await this.permissionText(card);
+    const text = this.permissionText(card, context);
     // Permission cards are private-chat only: never spam approved groups with system requests.
     for (const target of this.ownerTargets()) {
       try {
@@ -2362,6 +2496,23 @@ export class TgAgent {
       timer.unref?.();
       this.permissionTimers.set(token, timer);
     }
+  }
+
+  private async handlePermissionAsked(d: any): Promise<void> {
+    const requestID = String(d.requestID ?? d.id ?? d.permissionID ?? d.permission?.id ?? "");
+    const sessionID = String(d.sessionID ?? d.permission?.sessionID ?? "");
+    if (!requestID || !sessionID) {
+      this.warn("permission.asked without request/session id:", Object.keys(d ?? {}).join(","));
+      return;
+    }
+    if (!(await this.isCardSessionAllowed(sessionID))) return;
+    const action = String(d.action ?? d.permission?.action ?? "action");
+    const resources: string[] = Array.isArray(d.resources)
+      ? d.resources.map(String)
+      : Array.isArray(d.permission?.resources)
+        ? d.permission.resources.map(String)
+        : [];
+    await this.createPermissionCard({ requestID, sessionID, action, resources });
   }
 
   private async handlePermissionReplied(d: any): Promise<void> {

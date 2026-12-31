@@ -203,6 +203,58 @@ export function isSessionDescendantOf(
   return false;
 }
 
+export interface SessionContext {
+  id: string;
+  title?: string;
+  directory?: string;
+}
+
+/**
+ * Read title/directory for one session from OpenCode SQLite DB (`session_v2`).
+ * Returns undefined when the DB/row/columns are unavailable (callers fall back to session id).
+ */
+export async function readSessionContextFromDb(
+  dbPath: string,
+  sessionID: string,
+): Promise<SessionContext | undefined> {
+  const id = String(sessionID ?? "").trim();
+  if (!id || !dbPath || !existsSync(dbPath)) return undefined;
+  let DatabaseSync: any;
+  try {
+    const mod: any = await import("node:sqlite");
+    DatabaseSync = mod.DatabaseSync;
+  } catch {
+    return undefined;
+  }
+  if (typeof DatabaseSync !== "function") return undefined;
+  let db: any;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch {
+    try {
+      db = new DatabaseSync(dbPath);
+    } catch {
+      return undefined;
+    }
+  }
+  try {
+    const row: any = db.prepare("SELECT title, directory FROM session_v2 WHERE id = ? LIMIT 1").get(id);
+    if (!row) return undefined;
+    const out: SessionContext = { id };
+    if (typeof row.title === "string" && row.title.trim()) out.title = row.title.trim();
+    if (typeof row.directory === "string" && row.directory.trim()) out.directory = row.directory.trim();
+    return out;
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Parse delegated-sessions registry written by opencode-sessions-plugin:
  * `{ version, updatedAt, sessions: { <id>: { updatedAt, ... } } }` -> id -> updatedAt (ms).

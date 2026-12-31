@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -30,6 +30,13 @@ import {
 } from "../src/pure.ts";
 import { MessageArchive } from "../src/archive.ts";
 import { loadConfig } from "../src/config.ts";
+import {
+  listPendingPermissionsHttp,
+  parsePendingPermissionsResponse,
+  parseServiceInfo,
+  readServiceInfo,
+  replyPermissionHttp,
+} from "../src/opencode-service.ts";
 import { isSessionDescendantOf, parseDelegatedSessionsRegistry } from "../src/sessions.ts";
 
 test("splitText respects limit and prefers boundaries", () => {
@@ -908,6 +915,10 @@ test("loadConfig validates nullable/empty numeric options and clamps typingInter
     assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: 0 }, dir).delegatedSessionsTtlMs, 0);
     assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: 5000 }, dir).delegatedSessionsTtlMs, 5000);
     assert.equal(loadConfig({ tokenFile, delegatedSessionsTtlMs: "bad" }, dir).delegatedSessionsTtlMs, 7 * 24 * 60 * 60 * 1000);
+    assert.equal(cfg.serviceFile, join(homedir(), ".local", "state", "opencode", "service.json"));
+    assert.equal(cfg.logFile, join(dir, ".tg-agent", "tg-agent.log"));
+    assert.equal(loadConfig({ tokenFile, serviceFile: "svc.json" }, dir).serviceFile, join(dir, "svc.json"));
+    assert.equal(loadConfig({ tokenFile, logFile: ".logs/tg.log" }, dir).logFile, join(dir, ".logs", "tg.log"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -971,4 +982,106 @@ test("parseDelegatedSessionsRegistry reads sessions map and normalizes timestamp
   assert.equal(m.size, 2);
   assert.equal(parseDelegatedSessionsRegistry(null).size, 0);
   assert.equal(parseDelegatedSessionsRegistry({ sessions: [] }).size, 0);
+});
+
+test("parseServiceInfo / readServiceInfo: valid, missing, malformed", () => {
+  assert.deepEqual(parseServiceInfo({ url: " http://127.0.0.1:4096/ ", password: "secret" }), {
+    url: "http://127.0.0.1:4096",
+    password: "secret",
+  });
+  assert.equal(parseServiceInfo({ url: "http://127.0.0.1:4096", password: "" }), undefined);
+  assert.equal(parseServiceInfo({ url: "ftp://x", password: "secret" }), undefined);
+  assert.equal(parseServiceInfo(null), undefined);
+  assert.equal(parseServiceInfo([]), undefined);
+  const dir = mkdtempSync(join(tmpdir(), "tg-service-"));
+  try {
+    assert.equal(readServiceInfo(join(dir, "missing.json")), undefined);
+    writeFileSync(join(dir, "bad.json"), "{nope");
+    assert.equal(readServiceInfo(join(dir, "bad.json")), undefined);
+    writeFileSync(join(dir, "svc.json"), JSON.stringify({ url: "http://127.0.0.1:9999", password: "p" }));
+    assert.deepEqual(readServiceInfo(join(dir, "svc.json")), { url: "http://127.0.0.1:9999", password: "p" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parsePendingPermissionsResponse handles data/array/nested shapes and fallbacks", () => {
+  const parsed = parsePendingPermissionsResponse(
+    {
+      data: [
+        { id: "per_1", sessionID: "ses_1", action: "shell", resources: ["ls"], save: true },
+        { permission: { id: "per_2", sessionID: "ses_2", action: "edit", resources: ["a.ts"] } },
+        { id: "per_3" },
+        { id: "" },
+        null,
+      ],
+    },
+    "ses_fallback",
+  );
+  assert.deepEqual(parsed, [
+    { requestID: "per_1", sessionID: "ses_1", action: "shell", resources: ["ls"], save: true },
+    { requestID: "per_2", sessionID: "ses_2", action: "edit", resources: ["a.ts"] },
+    { requestID: "per_3", sessionID: "ses_fallback", action: "action", resources: [] },
+  ]);
+  assert.equal(parsePendingPermissionsResponse([{ requestID: "r1", action: "x" }], "s").length, 1);
+  assert.equal(parsePendingPermissionsResponse({ data: { permissions: [{ id: "r2" }] } }, "s")[0].requestID, "r2");
+  assert.deepEqual(parsePendingPermissionsResponse({ data: [] }, "s"), []);
+});
+
+test("HTTP permission helpers: Basic auth, reply statuses, GET list and errors (fetch mocked)", async () => {
+  const service = { url: "http://127.0.0.1:4096", password: "s3cret" };
+  const origFetch = globalThis.fetch;
+  const calls: Array<{ url: string; init: any }> = [];
+  const auth = "Basic " + Buffer.from("opencode:s3cret").toString("base64");
+  try {
+    globalThis.fetch = (async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      if (String(url).endsWith("/reply")) return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ data: [{ id: "per_9", sessionID: "ses_9", action: "shell", resources: ["pwd"] }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as any;
+    const ok = await replyPermissionHttp(service, "ses/9", "per/9", "once");
+    assert.deepEqual(ok, { kind: "ok", status: 204 });
+    const c = calls.at(-1)!;
+    assert.equal(c.url, "http://127.0.0.1:4096/api/session/ses%2F9/permission/per%2F9/reply");
+    assert.equal(c.init.method, "POST");
+    assert.equal(c.init.headers.Authorization, auth);
+    assert.equal(c.init.headers["Content-Type"], "application/json");
+    assert.equal(c.init.body, JSON.stringify({ decision: "once" }));
+
+    const list = await listPendingPermissionsHttp(service, "ses_9");
+    assert.deepEqual(list, [{ requestID: "per_9", sessionID: "ses_9", action: "shell", resources: ["pwd"] }]);
+    const g = calls.at(-1)!;
+    assert.equal(g.url, "http://127.0.0.1:4096/api/session/ses_9/permission");
+    assert.equal(g.init.method, "GET");
+    assert.equal(g.init.headers.Authorization, auth);
+
+    globalThis.fetch = (async () => new Response(null, { status: 404 })) as any;
+    assert.deepEqual(await replyPermissionHttp(service, "s", "r", "once"), { kind: "not_found", status: 404 });
+    assert.deepEqual(await listPendingPermissionsHttp(service, "s"), []);
+
+    globalThis.fetch = (async () => new Response("boom", { status: 500, statusText: "Internal Server Error" })) as any;
+    const err = await replyPermissionHttp(service, "s", "r", "once");
+    assert.equal(err.kind, "error");
+    assert.match((err as any).detail, /HTTP 500/);
+    await assert.rejects(() => listPendingPermissionsHttp(service, "s"), /HTTP 500/);
+
+    globalThis.fetch = (async () => {
+      throw new Error("connect ECONNREFUSED");
+    }) as any;
+    const net = await replyPermissionHttp(service, "s", "r", "once");
+    assert.equal(net.kind, "error");
+    assert.match((net as any).detail, /ECONNREFUSED/);
+    await assert.rejects(() => listPendingPermissionsHttp(service, "s"), /permission list request failed/);
+
+    assert.deepEqual(await replyPermissionHttp(undefined, "s", "r", "once"), { kind: "unavailable" });
+    assert.deepEqual(await replyPermissionHttp({ url: "http://x", password: "p" }, "", "", "once"), {
+      kind: "error",
+      detail: "empty sessionID/requestID",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

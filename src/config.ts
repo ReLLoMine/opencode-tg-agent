@@ -34,6 +34,10 @@ export interface AgentConfig {
   delegatedSessionsFile: string;
   /** TTL for delegated-session registry entries in ms (default 7 days; 0 disables TTL). */
   delegatedSessionsTtlMs: number;
+  /** OpenCode local service descriptor (url/password) for cross-location permission HTTP API. */
+  serviceFile: string;
+  /** Append-only warn log file (<project>/.tg-agent/tg-agent.log by default). */
+  logFile: string;
   ownerChatId?: number;
   namespace: string;
   archiveMaxBytes: number;
@@ -236,6 +240,14 @@ export function loadConfig(options: Record<string, unknown>, locationDir: string
       typeof opts.delegatedSessionsFile === "string" && opts.delegatedSessionsFile.trim()
         ? absPath(opts.delegatedSessionsFile.trim(), locationDir)
         : join(locationDir, ".tg-agent", "agent-sessions.json"),
+    serviceFile:
+      typeof opts.serviceFile === "string" && opts.serviceFile.trim()
+        ? absPath(opts.serviceFile.trim(), locationDir)
+        : join(homedir(), ".local", "state", "opencode", "service.json"),
+    logFile:
+      typeof opts.logFile === "string" && opts.logFile.trim()
+        ? absPath(opts.logFile.trim(), locationDir)
+        : join(locationDir, ".tg-agent", "tg-agent.log"),
     delegatedSessionsTtlMs: (() => {
       const raw = opts.delegatedSessionsTtlMs;
       if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) {
